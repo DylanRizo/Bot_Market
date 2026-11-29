@@ -2,7 +2,7 @@ name: pruebas
 
 on:
   push:
-    branches: [main]
+    branches: [main, soporte-linux]
   pull_request:
   workflow_dispatch:
 
@@ -11,8 +11,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # El bot corre en Windows y en Mac.
-        os: [windows-latest, macos-latest]
+        # El bot corre en Windows y en Mac. Linux esta en prueba para el
+        # servidor con pantalla virtual (Xvfb).
+        os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
