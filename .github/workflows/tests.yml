@@ -2,7 +2,7 @@ name: pruebas
 
 on:
   push:
-    branches: [main, soporte-linux]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
