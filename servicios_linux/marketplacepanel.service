@@ -1,0 +1,14 @@
+[Unit]
+Description=Panel web del MarketplaceBot (solo local, se alcanza por tunel SSH)
+After=network.target
+[Service]
+Type=simple
+User=raul
+WorkingDirectory=/home/raul/bot
+Environment=DISPLAY=:99
+EnvironmentFile=-/home/raul/.config/marketplacebot/env
+ExecStart=/home/raul/bot/.venv/bin/python marketplace_bot_dashboard.py --no-open --host 127.0.0.1 --port 8787
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=multi-user.target

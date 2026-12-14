@@ -11,8 +11,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # El bot corre en Windows y en Mac.
-        os: [windows-latest, macos-latest]
+        # El bot corre en Windows, en Mac y en el servidor Debian con
+        # pantalla virtual (Xvfb). Ver GUIA_LINUX.md.
+        os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
