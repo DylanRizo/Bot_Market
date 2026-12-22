@@ -207,8 +207,9 @@ generan de dos maneras:
 ### SGI La Comarca + Google Drive (recomendada)
 
 Descrita en el [README](README.md#conexion-con-el-sgi-y-google-drive-opcional).
-Con `Bot activo` encendido el trabajador sincroniza cada hora (a los 10 minutos
-si la ultima vez fallo) y no arma una semana con existencias viejas si no puede
+Con `Bot activo` encendido el trabajador sincroniza cada hora dentro del horario
+(a los 10 minutos si la ultima vez fallo) y cada 6 horas fuera de el (a la hora
+si fallo), para no gastar las horas gratuitas del SGI. No arma una semana con existencias viejas si no puede
 sincronizar. Solo publica lo que tiene stock y precio unico de venta; los
 productos descartados aparecen en el panel con su motivo. Justo antes de cada
 anuncio vuelve a comprobar stock, precio y fotos contra el SGI y omite el
