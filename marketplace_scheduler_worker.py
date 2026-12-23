@@ -47,6 +47,10 @@ UNCERTAIN_PUBLISH_DETAIL = (
 SGI_STATE_KEY = "sgi_sync"
 SGI_SYNC_INTERVAL_SECONDS = 60 * 60
 SGI_RETRY_AFTER_FAILURE_SECONDS = 10 * 60
+# Fuera del horario no se publica: basta refrescar de vez en cuando. Cada consulta
+# despierta Render y Neon, que en el plan gratuito tienen horas contadas.
+SGI_SYNC_OFF_HOURS_SECONDS = 6 * 60 * 60
+SGI_RETRY_OFF_HOURS_SECONDS = 60 * 60
 # Motivos para no publicar que no son fallas: se omite el trabajo y se sigue.
 SGI_SKIP_CODES = {"OUT_OF_STOCK", "PRICE_ISSUE", "NO_PHOTOS"}
 SGI_RETRY_CODES = {"UNAVAILABLE", "RATE_LIMITED", "INVALID_RESPONSE"}
@@ -333,10 +337,13 @@ def sgi_configured() -> bool:
     return bool((load_settings().get("sgi") or {}).get("base_url")) and integration_key_configured()
 
 
-def sgi_sync_due(store: MarketplaceStore, now: float | None = None) -> bool:
+def sgi_sync_due(store: MarketplaceStore, now: float | None = None, *, in_hours: bool = True) -> bool:
     state = store.worker_state(SGI_STATE_KEY)
     attempted = float(state.get("attempted_at_epoch") or 0)
-    wait = SGI_SYNC_INTERVAL_SECONDS if state.get("status") == "ok" else SGI_RETRY_AFTER_FAILURE_SECONDS
+    if state.get("status") == "ok":
+        wait = SGI_SYNC_INTERVAL_SECONDS if in_hours else SGI_SYNC_OFF_HOURS_SECONDS
+    else:
+        wait = SGI_RETRY_AFTER_FAILURE_SECONDS if in_hours else SGI_RETRY_OFF_HOURS_SECONDS
     return (now if now is not None else time.time()) - attempted >= wait
 
 
@@ -668,7 +675,7 @@ def run_once(store: MarketplaceStore) -> bool:
     store.heartbeat("scheduler", {"status": "idle", "pid": __import__("os").getpid(), "enabled": config["enabled"]})
     if not config["enabled"]:
         return False
-    if sgi_configured() and sgi_sync_due(store):
+    if sgi_configured() and sgi_sync_due(store, in_hours=schedule_window(config)[0]):
         try:
             report = refresh_from_sgi(store)
             log(
@@ -754,7 +761,19 @@ def register_pid(path: Path = WORKER_PID_PATH) -> None:
     atexit.register(cleanup)
 
 
-MONITOR_EVERY_SECONDS = 30
+# Neon duerme tras 5 minutos sin consultas y Render tras 15 sin trafico, y sus
+# planes gratuitos cobran por hora despierta. Con un pulso cada 30 segundos no
+# dormian nunca. En horario se usan 10 minutos (Render sigue despierto y responde
+# en seguida); fuera de horario, una hora, para que duerman los dos.
+MONITOR_IN_HOURS_SECONDS = 10 * 60
+MONITOR_OFF_HOURS_SECONDS = 60 * 60
+# Tras recibir una orden hay alguien usando el SGI: se atiende rapido un rato.
+MONITOR_ACTIVE_SECONDS = 60
+MONITOR_ACTIVE_WINDOW_SECONDS = 5 * 60
+# Render tarda cerca de un minuto en despertar, asi que el primer intento puede
+# fallar. Se insiste pocas veces: si el SGI esta caido, no hay que machacarlo.
+MONITOR_RETRY_SECONDS = 60
+MONITOR_MAX_RETRIES = 3
 MONITOR_TIMEOUT_SECONDS = 45
 # Una vuelta del trabajador (publicar, renovar, leer anuncios) y una orden del
 # SGI no corren a la vez: las ordenes se ejecutan cuando el trabajador esta libre.
@@ -764,7 +783,8 @@ WORK_LOCK = threading.Lock()
 def monitor_pulse(store: MarketplaceStore, send=None, pending=None) -> str:
     """Un pulso al SGI. Ocupado, solo informa; libre, recibe y ejecuta ordenes.
 
-    Devuelve "idle", "busy", "off" o "error" (para las pruebas y el registro)."""
+    Devuelve "idle", "orders" (ejecuto ordenes), "busy", "off" o "error"; de eso
+    depende cuanto se espera hasta el siguiente pulso."""
     # Se resuelven al llamar: las pruebas reemplazan el envio real.
     send = send or send_configured_snapshot
     pending = pending or pending_result_count
@@ -775,11 +795,15 @@ def monitor_pulse(store: MarketplaceStore, send=None, pending=None) -> str:
             return "off"
         # Con ordenes recien ejecutadas, el resultado se entrega en seguida en
         # vez de esperar el siguiente pulso.
+        executed = False
         for _ in range(3):
             if not idle or not pending(store):
                 break
+            executed = True
             send(store, config, accept_commands=True, timeout=MONITOR_TIMEOUT_SECONDS)
-        return "idle" if idle else "busy"
+        if not idle:
+            return "busy"
+        return "orders" if executed else "idle"
     except SgiError as exc:
         log(f"No se pudo enviar el pulso del monitor: {exc.code}")
         return "error"
@@ -791,14 +815,45 @@ def monitor_pulse(store: MarketplaceStore, send=None, pending=None) -> str:
             WORK_LOCK.release()
 
 
+class PulsePacer:
+    """Decide cuanto esperar hasta el siguiente pulso segun como fue el anterior."""
+
+    def __init__(self) -> None:
+        self._retries = 0
+        self._active_until = 0.0
+
+    def next_wait(self, result: str, in_hours: bool, now: float) -> int:
+        if result == "orders":
+            self._active_until = now + MONITOR_ACTIVE_WINDOW_SECONDS
+        # Ocupado, el SGI no entrega ordenes: se vuelve a preguntar pronto, con
+        # el mismo tope que un fallo para no quedarse insistiendo.
+        if result in {"error", "busy"}:
+            if self._retries < MONITOR_MAX_RETRIES:
+                self._retries += 1
+                return MONITOR_RETRY_SECONDS
+        self._retries = 0
+        if result != "error" and now < self._active_until:
+            return MONITOR_ACTIVE_SECONDS
+        return MONITOR_IN_HOURS_SECONDS if in_hours else MONITOR_OFF_HOURS_SECONDS
+
+
+def in_schedule_hours(store: MarketplaceStore) -> bool:
+    try:
+        return schedule_window(load_config(store))[0]
+    except Exception as exc:  # noqa: BLE001 - sin horario legible, el pulso sigue vivo.
+        log(f"No pude leer el horario para el pulso: {type(exc).__name__}")
+        return True
+
+
 def start_monitor_thread(store: MarketplaceStore) -> threading.Event:
     """El pulso corre aparte: mientras el trabajador publica, el SGI sigue viendo al bot."""
     stop = threading.Event()
+    pacer = PulsePacer()
 
     def loop() -> None:
         while True:
-            monitor_pulse(store)
-            if stop.wait(MONITOR_EVERY_SECONDS):
+            result = monitor_pulse(store)
+            if stop.wait(pacer.next_wait(result, in_schedule_hours(store), time.monotonic())):
                 return
 
     threading.Thread(target=loop, name="sgi-monitor", daemon=True).start()

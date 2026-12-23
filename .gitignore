@@ -52,3 +52,7 @@ sgi_drive_cache/
 sgi_drive_index.json
 sgi_codigos_anteriores.json
 sgi_sync_report.json
+
+# Credencial de la cuenta de servicio de Google (clave privada): nunca al repo
+cuenta_servicio_google.json
+.autorizacion_drive_en_curso.json

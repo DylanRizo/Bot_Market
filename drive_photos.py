@@ -23,6 +23,11 @@ from typing import Any, Callable, Iterable
 SCRATCH_DIR = Path(__file__).resolve().parent
 CREDENTIALS_PATH = SCRATCH_DIR / "credenciales_google.json"
 TOKEN_PATH = SCRATCH_DIR / "token_google_drive.json"
+# Credencial de cuenta de servicio: un "usuario robot" de Google al que se le
+# comparte la carpeta de fotos en modo lector. No caduca ni pide consentimiento,
+# asi que el trabajador desatendido no vuelve a quedarse sin fotos cada semana.
+# Si el fichero existe tiene prioridad sobre el token de usuario.
+SERVICE_ACCOUNT_PATH = SCRATCH_DIR / "cuenta_servicio_google.json"
 CACHE_DIR = SCRATCH_DIR / "sgi_drive_cache"
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -215,8 +220,12 @@ class DriveLibrary:
         cache_dir: Path = CACHE_DIR,
         open_url: Callable[[str], None] | None = None,
         timeout_seconds: int | None = None,
+        service_account_path: Path = SERVICE_ACCOUNT_PATH,
     ) -> DriveLibrary:
         """Conecta con Drive; si falta el permiso y es interactivo, pide el consentimiento.
+
+        Con una cuenta de servicio no hay consentimiento que pedir ni token que
+        caduque: basta con que la carpeta este compartida con su correo.
 
         ``open_url`` recibe el enlace de Google en lugar de abrir un navegador: el
         panel corre como proceso oculto y desde ahi el navegador no siempre abre.
@@ -224,6 +233,14 @@ class DriveLibrary:
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
         from googleapiclient.discovery import build
+
+        if service_account_path.is_file():
+            from google.oauth2 import service_account
+
+            cuenta = service_account.Credentials.from_service_account_file(
+                str(service_account_path), scopes=SCOPES
+            )
+            return cls(build("drive", "v3", credentials=cuenta, cache_discovery=False), cache_dir)
 
         credentials = None
         if token_path.is_file():

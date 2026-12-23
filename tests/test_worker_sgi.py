@@ -172,3 +172,13 @@ def test_espacia_la_sincronizacion_y_reintenta_antes_tras_un_fallo(store):
     assert worker.sgi_sync_due(store, now) is False
     store.heartbeat(worker.SGI_STATE_KEY, {"status": "error", "attempted_at_epoch": now - 11 * 60})
     assert worker.sgi_sync_due(store, now) is True
+
+
+def test_fuera_de_horario_consulta_el_catalogo_mucho_menos(store):
+    now = time.time()
+    assert worker.sgi_sync_due(store, now, in_hours=False) is True
+    store.heartbeat(worker.SGI_STATE_KEY, {"status": "ok", "attempted_at_epoch": now - 2 * 60 * 60})
+    assert worker.sgi_sync_due(store, now, in_hours=False) is False
+    assert worker.sgi_sync_due(store, now) is True  # al abrir el horario se refresca en seguida
+    store.heartbeat(worker.SGI_STATE_KEY, {"status": "error", "attempted_at_epoch": now - 11 * 60})
+    assert worker.sgi_sync_due(store, now, in_hours=False) is False
