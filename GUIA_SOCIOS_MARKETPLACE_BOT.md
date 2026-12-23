@@ -1,4 +1,4 @@
-# Guia para socios: Marketplace Bot
+# Guia para socios: Bot Marketplace La Comarca
 
 ## 1. Modelo recomendado: una instalacion privada por socio
 
@@ -62,9 +62,12 @@ privado que utilice el negocio.
 
 Si agregas un modulo `.py` nuevo al bot, anadelo tambien a la lista `$files` de
 `preparar_paquete_socios.ps1`; un modulo olvidado hace que el panel no arranque en
-la copia del socio.
+la copia del socio. La prueba `tests/test_paquete_socios.py` avisa si falta alguno.
 
 ## 3. Requisitos de otra computadora
+
+Si el socio usa una Mac, sigue [`GUIA_MAC.md`](GUIA_MAC.md) en lugar de las
+secciones 3, 4 y 9. El ZIP es el mismo.
 
 - Windows 10 u 11.
 - Google Chrome instalado.
@@ -143,8 +146,9 @@ debe usar un puerto y una carpeta de Chrome diferentes.
 4. Marca las cuentas, dias, horario, maximo diario e intervalo.
 5. Selecciona los productos del catalogo.
 6. En `Fotos definidas por producto y cuenta`, marca las fotos permitidas para
-   cada cuenta. Puede usarse la misma foto en cuentas diferentes. En `Orden de
-   subida` ordena las fotos con las flechas; la primera es la portada.
+   cada cuenta. Puede usarse la misma foto en cuentas diferentes. Sin `Orden
+   manual`, cada publicacion abre con otra portada; con `Orden manual` ordenas
+   las fotos con las flechas y la primera es la portada.
 7. Pulsa `Guardar reglas`.
 8. Pulsa `Generar semana` y revisa el calendario.
 9. Aprueba solo los trabajos correctos.

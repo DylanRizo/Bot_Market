@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from marketplace_platform import SecretStoreMissing, load_secret, save_secret
+
 
 DEFAULT_MODEL = os.environ.get("OPENAI_MODEL") or os.environ.get("FIRUPOST_OPENAI_MODEL") or "gpt-5.6-luna"
 DEFAULT_TONE = "directo, cercano y profesional"
@@ -17,7 +19,8 @@ Usa entre 70 y 120 palabras, texto sencillo y un tono directo, cercano y profesi
 Conserva exactamente los datos proporcionados. No inventes marcas, materiales, beneficios, medidas ni condiciones.
 No menciones SKU, codigos internos, cantidades de stock, automatizacion ni inteligencia artificial.
 Incluye precio, variantes disponibles, ubicacion y una llamada a escribir para coordinar la entrega.
-No uses emojis, hashtags, mayusculas sostenidas ni titulos decorativos."""
+No uses emojis, hashtags, mayusculas sostenidas ni titulos decorativos.
+Si recibes "evitar", son descripciones ya publicadas: no repitas sus frases, su inicio ni su orden."""
 
 TAGS_DEVELOPER_PROMPT = """Genera etiquetas de producto para el campo "Product tags" de Facebook Marketplace.
 Devuelve solamente entre 4 y 8 etiquetas separadas por comas, sin hashtags ni explicaciones.
@@ -30,15 +33,7 @@ def load_api_key() -> str:
     if environment_key:
         return environment_key
     secret_path = SECRET_PATH if SECRET_PATH.is_file() else LEGACY_SECRET_PATH
-    if not secret_path.is_file():
-        return ""
-    try:
-        import win32crypt
-
-        encrypted = secret_path.read_bytes()
-        return win32crypt.CryptUnprotectData(encrypted, None, None, None, 0)[1].decode("utf-8").strip()
-    except Exception:
-        return ""
+    return load_secret("openai_api_key", secret_path)
 
 
 def save_api_key(api_key: str) -> None:
@@ -46,20 +41,10 @@ def save_api_key(api_key: str) -> None:
     if len(key) < 20:
         raise ValueError("La clave de OpenAI no parece valida.")
     try:
-        import win32crypt
-
-        encrypted = win32crypt.CryptProtectData(
-            key.encode("utf-8"),
-            "Marketplace Bot OpenAI API key",
-            None,
-            None,
-            None,
-            0,
-        )
-        SECRET_PATH.write_bytes(encrypted)
-        os.environ["OPENAI_API_KEY"] = key
-    except ImportError as exc:
+        save_secret("openai_api_key", SECRET_PATH, key, "Marketplace Bot OpenAI API key")
+    except SecretStoreMissing as exc:
         raise RuntimeError("En este equipo configura OPENAI_API_KEY como variable de entorno.") from exc
+    os.environ["OPENAI_API_KEY"] = key
 
 
 def ai_status() -> dict[str, Any]:
@@ -159,8 +144,9 @@ def generate_product_tags(
     *,
     enabled: bool = True,
     model: str | None = None,
+    fallback: list[str] | None = None,
 ) -> tuple[list[str], str]:
-    fallback = local_product_tags(facts)
+    fallback = sanitize_tags(fallback) if fallback else local_product_tags(facts)
     if not enabled:
         return fallback, "local-disabled"
     api_key = load_api_key()

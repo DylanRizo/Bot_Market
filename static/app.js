@@ -2,6 +2,8 @@
     let assistantReview = {};
     let customPhotos = [];
     let autoPhotoDraft = {};
+    // Productos con orden de fotos fijado a mano, por cuenta: {cuenta: {familia: true}}.
+    let autoPhotoManual = {};
     let autoPhotoDraftDirty = false;
     let dirty = false;
     // Mientras la persona edita las reglas, el refresco periodico no debe pisarlas.
@@ -37,6 +39,9 @@
           ...(options.headers || {}),
         },
       });
+      if (response.status === 401) {
+        throw new Error("El panel se reinició y esta pestaña quedó con la llave vieja. Ciérrala y vuelve a abrir el panel con su iniciador.");
+      }
       const payload = await response.json();
       if (!response.ok || payload.ok === false) throw new Error(payload.error || "Error");
       return payload;
@@ -71,7 +76,30 @@
           autoPhotoDraft[account][product.key] = (defined?.length ? defined : product.images).map(image => image.id);
         });
       });
+      autoPhotoManual = JSON.parse(JSON.stringify(state.autonomy?.config?.photo_order_manual || {}));
       autoPhotoDraftDirty = false;
+    }
+
+    function photoOrderStrip(account, product) {
+      const ids = autoPhotoDraft[account]?.[product.key] || [];
+      const ordered = ids.map(id => product.images.find(image => image.id === id)).filter(Boolean);
+      const manual = Boolean(autoPhotoManual[account]?.[product.key]);
+      const toggle = `<label class="toggle-line order-toggle"><input type="checkbox" data-order-manual-account="${escapeHtml(account)}" data-order-manual-family="${escapeHtml(product.key)}" ${manual ? "checked" : ""}> Orden manual</label>`;
+      if (!manual) {
+        return `<div class="photo-order">${toggle}<small class="muted">Automático: cada publicación nueva de este producto abre con la foto siguiente, así se prueban todas las portadas.</small></div>`;
+      }
+      if (!ordered.length) return `<div class="photo-order">${toggle}<small class="muted">Marca fotos arriba para ordenarlas.</small></div>`;
+      return `<div class="photo-order">${toggle}
+        <div class="order-strip">${ordered.map((image, index) => `<div class="order-item ${index === 0 ? "order-cover" : ""}">
+          <img src="${escapeHtml(image.url)}" alt="Foto ${index + 1}">
+          <span>${index === 0 ? "Portada" : `${index + 1}`}</span>
+          <div class="order-buttons">
+            <button type="button" title="Mover antes" data-order-move="-1" data-order-account="${escapeHtml(account)}" data-order-family="${escapeHtml(product.key)}" data-order-id="${escapeHtml(image.id)}" ${index === 0 ? "disabled" : ""}>&larr;</button>
+            <button type="button" title="Mover después" data-order-move="1" data-order-account="${escapeHtml(account)}" data-order-family="${escapeHtml(product.key)}" data-order-id="${escapeHtml(image.id)}" ${index === ordered.length - 1 ? "disabled" : ""}>&rarr;</button>
+          </div>
+        </div>`).join("")}</div>
+        <small class="muted">La primera foto es la portada. Pulsa "Guardar reglas" para aplicar el orden.</small>
+      </div>`;
     }
 
     function renderAutoPhotoAssignments() {
@@ -107,41 +135,14 @@
               <input type="checkbox" data-auto-photo-account="${escapeHtml(account)}" data-auto-photo-family="${escapeHtml(product.key)}" value="${escapeHtml(image.id)}" ${selected.has(image.id) ? "checked" : ""}>
             </label>`).join("")}</div>
           </div>`).join("");
-          // Orden de subida: la primera foto es la portada del anuncio.
-          const imagesById = new Map(product.images.map(image => [image.id, image]));
-          const ordered = (autoPhotoDraft[account]?.[product.key] || []).filter(id => imagesById.has(id));
-          const orderStrip = ordered.length > 1 ? `<div class="photo-order">
-            <span class="photo-color-label">Orden de subida <small>la 1.ª es la portada</small></span>
-            <div class="photo-picker">${ordered.map((id, position) => {
-              const image = imagesById.get(id);
-              const move = (delta, label, symbol, disabled) => `<button type="button" class="icon-button" data-auto-photo-move="${escapeHtml(id)}" data-auto-photo-account="${escapeHtml(account)}" data-auto-photo-family="${escapeHtml(product.key)}" data-delta="${delta}" title="${label}" aria-label="${label}" ${disabled ? "disabled" : ""}>${symbol}</button>`;
-              return `<div class="photo-order-item" title="${escapeHtml(image.name)}">
-                <img src="${escapeHtml(image.url)}" alt="${escapeHtml(product.label)} - posición ${position + 1}">
-                <span class="photo-order-badge">${position + 1}</span>
-                <div class="review-photo-controls">${move(-1, "Mover foto antes", "←", position === 0)}${move(1, "Mover foto después", "→", position === ordered.length - 1)}</div>
-              </div>`;
-            }).join("")}</div>
-          </div>` : "";
+          // El orden de subida (manual o automatico) lo muestra photoOrderStrip.
           return `<div class="photo-account"><strong>${escapeHtml(accounts[account]?.display_name || account)}</strong>
             ${choices || '<span class="muted">Sin fotos disponibles</span>'}
-            ${orderStrip}
             <span class="photo-count">${selected.size} fotos seleccionadas</span>
+            ${choices ? photoOrderStrip(account, product) : ""}
           </div>`;
         }).join("")}</div>
       </article>`).join("");
-      document.querySelectorAll("[data-auto-photo-move]").forEach(button => {
-        button.onclick = () => {
-          const list = autoPhotoDraft[button.dataset.autoPhotoAccount]?.[button.dataset.autoPhotoFamily];
-          if (!list) return;
-          const from = list.indexOf(button.dataset.autoPhotoMove);
-          const to = from + Number(button.dataset.delta);
-          if (from < 0 || to < 0 || to >= list.length) return;
-          [list[from], list[to]] = [list[to], list[from]];
-          autoPhotoDraftDirty = true;
-          setDirty();
-          renderAutoPhotoAssignments();
-        };
-      });
       document.querySelectorAll("input[data-auto-photo-account]").forEach(input => {
         input.onchange = () => {
           const account = input.dataset.autoPhotoAccount;
@@ -152,8 +153,35 @@
             toast("Solo se pueden usar hasta 10 fotos por publicación");
             return;
           }
-          input.checked ? selected.add(input.value) : selected.delete(input.value);
-          autoPhotoDraft[account][family] = [...selected];
+          // Conserva el orden elegido: una foto nueva va al final.
+          const current = autoPhotoDraft[account]?.[family] || [];
+          autoPhotoDraft[account][family] = input.checked
+            ? [...current.filter(id => id !== input.value), input.value]
+            : current.filter(id => id !== input.value);
+          autoPhotoDraftDirty = true;
+          setDirty();
+          renderAutoPhotoAssignments();
+        };
+      });
+      document.querySelectorAll("[data-order-manual-account]").forEach(input => {
+        input.onchange = () => {
+          const account = input.dataset.orderManualAccount;
+          const family = input.dataset.orderManualFamily;
+          (autoPhotoManual[account] ||= {})[family] = input.checked;
+          autoPhotoDraftDirty = true;
+          setDirty();
+          renderAutoPhotoAssignments();
+        };
+      });
+      document.querySelectorAll("[data-order-move]").forEach(button => {
+        button.onclick = () => {
+          const { orderAccount: account, orderFamily: family, orderId: id } = button.dataset;
+          const list = [...(autoPhotoDraft[account]?.[family] || [])];
+          const from = list.indexOf(id);
+          const to = from + Number(button.dataset.orderMove);
+          if (from < 0 || to < 0 || to >= list.length) return;
+          [list[from], list[to]] = [list[to], list[from]];
+          autoPhotoDraft[account][family] = list;
           autoPhotoDraftDirty = true;
           setDirty();
           renderAutoPhotoAssignments();
@@ -274,6 +302,7 @@
       PRICE_ISSUE: ["Precio dudoso en el SGI", "Corrige el precio en el SGI; mientras tanto no se publica."],
       WORKER_ERROR: ["El trabajador tuvo un error", "Suele resolverse solo. Si se repite, reinicia el panel."],
       DRIVE_NOT_AUTHORIZED: ["Google Drive sin autorizar", "Pulsa \"Autorizar Google Drive\" en la sección del SGI."],
+      LEADS_UNANSWERED: ["Chats sin contestar", "Contéstales desde esa cuenta: el bot no responde mensajes. La lista está en la pestaña Leads."],
     };
     const HEALTH_LABELS = {
       ok: ["Lista", "ok"],
@@ -380,6 +409,9 @@
       $("safetyFailures").value = safety.failure_pause_threshold ?? 2;
       $("safetyWarmup").checked = safety.warmup_enabled !== false;
       $("safetyVary").checked = safety.vary_copy !== false;
+      $("safetyCover").checked = safety.vary_cover !== false;
+      $("safetyGlobalGap").value = safety.global_gap_minutes ?? 30;
+      $("safetyReuse").value = safety.reuse_days ?? 14;
       toggleSafetyFields();
     }
 
@@ -416,17 +448,34 @@
         failure_pause_threshold: Number($("safetyFailures").value || 2),
         warmup_enabled: $("safetyWarmup").checked,
         vary_copy: $("safetyVary").checked,
+        vary_cover: $("safetyCover").checked,
+        global_gap_minutes: Number($("safetyGlobalGap").value || 0),
+        reuse_days: Number($("safetyReuse").value || 14),
       };
     }
 
     function renderRulesHelp() {
       $("autoModeHelp").textContent = MODE_HELP[$("autoMode").value] || "";
       $("autoStrategyHelp").textContent = STRATEGY_HELP[$("autoAccountStrategy").value] || "";
+      renderAiHelp();
+    }
+
+    function renderAiHelp() {
+      const configured = Boolean(state.ai?.configured);
+      const box = $("autoAiEnabled");
+      // Sin clave no se puede encender, pero si ya estaba encendido se puede apagar.
+      box.disabled = !configured && !box.checked;
+      $("autoAiHelp").textContent = !configured
+        ? "Falta la clave de OpenAI: configúrala en Asistente > Configurar IA."
+        : box.checked
+          ? `Cada anuncio pide a OpenAI (${state.ai.model}) la descripción y las etiquetas, con un costo pequeño por publicación. Si la IA falla, se publica con el texto del bot. Los títulos los sigue armando el bot.`
+          : "Apagado: el bot redacta solo, sin costo, y varía el texto entre cuentas.";
     }
 
     function renderAutonomyForm(autonomy, config, accounts) {
       $("autoMode").value = config.mode || "supervised";
       $("autoAccountStrategy").value = config.account_strategy || "round_robin";
+      $("autoAiEnabled").checked = Boolean(config.ai_descriptions);
       const selectedAccounts = new Set(config.accounts || [config.account]);
       $("autoAccounts").innerHTML = Object.keys(accounts).map(key => `<label class="weekday-choice"><input type="checkbox" value="${escapeHtml(key)}" ${selectedAccounts.has(key) ? "checked" : ""}> ${escapeHtml(accounts[key].display_name || key)}</label>`).join("");
       $("autoAccounts").querySelectorAll("input").forEach(input => input.onchange = () => {
@@ -549,12 +598,26 @@
     }
 
     async function authorizeDrive() {
-      const result = await api("/api/sgi/drive/authorize", { method: "POST", body: "{}" });
-      const opened = window.open(result.url, "_blank", "noopener");
+      // La pestaña se abre en el mismo clic: si se abre después de esperar al
+      // servidor, el navegador la toma como ventana emergente y la bloquea.
+      const tab = window.open("", "_blank");
+      let result;
+      try {
+        result = await api("/api/sgi/drive/authorize", { method: "POST", body: "{}" });
+      } catch (error) {
+        if (tab) tab.close();
+        throw error;
+      }
+      let opened = false;
+      if (tab) {
+        tab.opener = null;
+        tab.location.href = result.url;
+        opened = true;
+      }
       // Si el navegador bloquea la ventana, queda un enlace para abrirla a mano.
       $("sgiLists").insertAdjacentHTML(
         "afterbegin",
-        `<p class="muted">Autoriza Google Drive en la pestaña de Google y luego pulsa Actualizar. <a href="${escapeHtml(result.url)}" target="_blank" rel="noopener">Abrir la autorización de Google</a></p>`,
+        `<p class="muted">Autoriza Google Drive en la pestaña de Google (el enlace vale 15 minutos) y luego pulsa Actualizar. <a href="${escapeHtml(result.url)}" target="_blank" rel="noopener">Abrir la autorización de Google</a></p>`,
       );
       toast(opened ? "Se abrió Google para autorizar Drive en solo lectura." : "Pulsa el enlace para autorizar Google Drive.");
     }
@@ -583,15 +646,18 @@
           ${dayItems.length ? dayItems.map(item => {
             const value = String(item.scheduled_at || "").slice(0, 16);
             const canCancel = ["planned", "queued", "retry", "blocked"].includes(item.status);
-            return `<div class="calendar-item ${escapeHtml(item.statusClass)}">
+            const cover = item.cover ? `<div class="calendar-cover" title="${item.cover.mode === "manual" ? "Portada fijada a mano" : item.cover.mode === "auto" ? "Portada rotada automáticamente" : "Portada"}">
+              <img src="${escapeHtml(item.cover.url)}" alt="Portada"><small>${item.cover.mode === "manual" ? "Portada manual" : item.cover.mode === "auto" ? "Portada automática" : "Portada"}</small></div>` : "";
+            return `<div class="calendar-item ${escapeHtml(item.statusClass)}">${cover}
               <span>${escapeHtml(value.slice(11))} · ${escapeHtml(labels[item.status] || item.status)}</span>
               <strong>${escapeHtml(String(item.name || "").replace(/ - automatico$/, ""))}</strong>
               <span>${escapeHtml(accountName(item.account))}${item.job?.category ? ` · <small>${escapeHtml(item.job.category)}</small>` : ""}</span>
+              ${item.job?.reuse && item.status === "planned" ? `<small class="calendar-reuse">${escapeHtml(item.detail || "Volver a publicar")}</small>` : ""}
               ${["blocked", "retry"].includes(item.status) || (item.status === "queued" && item.detail) ? `<small class="calendar-detail">${escapeHtml(item.detail || "")}</small>` : ""}
               <input type="datetime-local" value="${escapeHtml(value)}" data-move-value="${escapeHtml(item.id)}">
               <div class="calendar-actions">
                 <button data-auto-action="move" data-id="${escapeHtml(item.id)}" title="Cambiar hora">Mover</button>
-                ${item.status === "planned" ? `<button data-auto-action="approve" data-id="${escapeHtml(item.id)}">Aprobar</button>` : ""}
+                ${item.status === "planned" ? `<button data-auto-action="approve" data-id="${escapeHtml(item.id)}">${item.job?.reuse?.replace_listing ? "Aprobar: borrar y volver a subir" : "Aprobar"}</button>` : ""}
                 ${item.status === "blocked" ? `<button data-auto-action="retry" data-id="${escapeHtml(item.id)}">Reintentar</button>` : ""}
                 ${canCancel ? `<button data-auto-action="cancel" data-id="${escapeHtml(item.id)}">Omitir</button>` : ""}
               </div>
@@ -600,7 +666,7 @@
         </div>`;
       }).join("");
       document.querySelectorAll("[data-auto-action]").forEach(button => {
-        button.onclick = () => autonomyItemAction(button.dataset.id, button.dataset.autoAction);
+        button.onclick = () => autonomyItemAction(button.dataset.id, button.dataset.autoAction).catch(error => toast(error.message));
       });
     }
 
@@ -710,6 +776,7 @@
         mode: $("autoMode").value,
         accounts: [...$("autoAccounts").querySelectorAll("input:checked")].map(input => input.value),
         account_strategy: $("autoAccountStrategy").value,
+        ai_descriptions: $("autoAiEnabled").checked,
         start_time: $("autoStart").value,
         end_time: $("autoEnd").value,
         max_per_day: Number($("autoMaxDaily").value || 3),
@@ -719,6 +786,7 @@
         active_days: [...$("autoDays").querySelectorAll("input:checked")].map(input => Number(input.value)),
         selected_families: [...$("autoFamilies").querySelectorAll("input:checked")].map(input => input.value),
         account_photo_assignments: autoPhotoDraft,
+        photo_order_manual: autoPhotoManual,
       };
     }
 
@@ -740,17 +808,20 @@
       const result = await api("/api/autonomy/generate", { method: "POST", body: JSON.stringify({ replace }) });
       state.autonomy = result.autonomy;
       renderAutonomy();
-      const { created, available_slots: available, skipped_slots: skipped, families } = result.result;
+      const { created, available_slots: available, skipped_slots: skipped, families, resting = [] } = result.result;
       const note = $("autoGenerateNote");
       note.hidden = false;
       note.classList.toggle("warning", skipped > 0);
       note.innerHTML = skipped > 0
         ? `<strong>Se agregaron ${created} publicaciones y ${skipped} de ${available} espacios quedaron vacíos.</strong> Solo hay ${families} ${families === 1 ? "producto" : "productos"} con fotos que todavía no se usaron en esas cuentas. Para llenar más días, marca otra cuenta, sube a Drive fotos de más productos con stock o vuelve a sincronizar cuando haya más inventario.`
         : `<strong>Se agregaron ${created} publicaciones</strong> en los ${available} espacios de la semana.`;
+      if (resting.length) note.innerHTML += ` Descansan por casi no dar leads en dos semanas: ${escapeHtml(resting.join(", "))}.`;
       toast(`${created} publicaciones agregadas al calendario`);
     }
 
     async function approveAutonomyWeek() {
+      const reuse = (state.autonomy?.queue || []).filter(item => item.status === "planned" && item.job?.reuse?.replace_listing);
+      if (reuse.length && !confirm(`Se aprobarán todas las publicaciones pendientes. ${reuse.length} de ellas borran el anuncio anterior (agotado) y lo vuelven a subir. ¿Continuar?`)) return;
       const result = await api("/api/autonomy/approve", { method: "POST", body: "{}" });
       state.autonomy = result.autonomy;
       renderAutonomy();
@@ -758,6 +829,11 @@
     }
 
     async function autonomyItemAction(id, action) {
+      if (action === "approve") {
+        const item = (state.autonomy?.queue || []).find(entry => entry.id === id);
+        const old = item?.job?.reuse?.replace_listing;
+        if (old && !confirm(`Se borrará el anuncio anterior "${old.title}" (agotado, del ${old.listed_on}) y se volverá a subir este producto. ¿Continuar?`)) return;
+      }
       if (action === "retry") {
         const item = (state.autonomy?.queue || []).find(entry => entry.id === id);
         if (item && /Publish/i.test(item.detail || "") && /incierto|puede haberse creado|puede existir/i.test(item.detail || "")) {
@@ -770,10 +846,22 @@
         }
       }
       const payload = { id, action };
-      if (action === "move") payload.scheduled_at = document.querySelector(`[data-move-value="${CSS.escape(id)}"]`)?.value;
+      if (action === "move") {
+        const input = document.querySelector(`[data-move-value="${CSS.escape(id)}"]`);
+        payload.scheduled_at = input?.value;
+        if (!payload.scheduled_at) throw new Error("Elige la nueva fecha y hora en el campo de arriba.");
+        if (payload.scheduled_at === input.defaultValue) throw new Error("Primero cambia la fecha u hora en el campo de arriba y luego pulsa Mover.");
+      }
       const result = await api("/api/autonomy/item", { method: "POST", body: JSON.stringify(payload) });
       state.autonomy = result.autonomy;
       renderAutonomy();
+      const done = {
+        move: `Movida al ${String(payload.scheduled_at).replace("T", " a las ")}`,
+        approve: "Aprobada: el bot la publicará a su hora",
+        cancel: "Omitida: ya no se publicará",
+        retry: "Se volverá a intentar",
+      };
+      toast(done[action] || "Listo");
     }
 
     function renderAssistant() {
@@ -1403,6 +1491,7 @@
         $("aiKeyInput").value = "";
         $("aiDialog").classList.add("hidden");
         renderAssistantAiStatus();
+        renderAiHelp();
         renderAssistantSummary();
         toast("IA configurada");
       } catch (error) {
@@ -1474,14 +1563,229 @@
       renderOverview();
     }
 
+    // --- Anuncios publicados ---------------------------------------------------
+    let listingsState = { listings: [], actions: [], scans: {}, labels: {} };
+    const LISTING_STATUS = { in_stock: "Activo", out_of_stock: "Agotado", sold: "Vendido", pending: "Pendiente", unknown: "?" };
+    const REC_TONE = {
+      wait: "info", keep: "ok", none: "muted", renew: "warn", review: "warn", edit: "warn",
+      delete: "danger", relist: "warn", mark_out_of_stock: "danger", mark_available: "warn",
+    };
+    const NEEDS_SOMETHING = new Set(["renew", "review", "edit", "delete", "relist", "mark_out_of_stock", "mark_available"]);
+    const ACTION_STATUS = { pending: "En cola", running: "En curso", done: "Hecha", failed: "Falló", cancelled: "Cancelada" };
+
+    async function loadListings() {
+      const payload = await api("/api/listings");
+      listingsState = payload.listings;
+      renderListings();
+    }
+
+    function daysText(days) {
+      if (days === null || days === undefined) return "?";
+      return days === 0 ? "hoy" : days === 1 ? "1 día" : `${days} días`;
+    }
+
+    const metric = (value, label) => `<div class="metric"><strong>${escapeHtml(String(value))}</strong><span>${escapeHtml(label)}</span></div>`;
+
+    function renderListings() {
+      const items = listingsState.listings || [];
+      const labels = listingsState.labels || {};
+      const accountSelect = $("listingsAccount");
+      const accounts = Object.keys(state.accounts?.accounts || {});
+      const chosen = accountSelect.value;
+      accountSelect.innerHTML = `<option value="">Todas las cuentas</option>` + accounts.map(key => `<option value="${escapeHtml(key)}">${escapeHtml(accountName(key))}</option>`).join("");
+      accountSelect.value = accounts.includes(chosen) ? chosen : "";
+
+      const active = items.filter(item => item.status === "in_stock");
+      const needs = items.filter(item => NEEDS_SOMETHING.has(item.recommendation));
+      const clicks = active.reduce((sum, item) => sum + (item.clicks_14d || 0), 0);
+      $("listingsMetrics").innerHTML = [
+        metric(active.length, "Anuncios activos"),
+        metric(needs.length, "Necesitan algo"),
+        metric(clicks, "Clics en 14 días (activos)"),
+        metric(items.filter(item => item.status === "sold").length, "Vendidos"),
+      ].join("");
+
+      const scans = listingsState.scans || {};
+      $("listingsScans").innerHTML = accounts.map(key => {
+        const scan = scans[key] || {};
+        const when = scan.scanned_at ? shortDate(scan.scanned_at) : "nunca";
+        const text = scan.status === "error" ? `error: ${scan.detail || scan.code || ""}` : scan.status === "requested" ? "revisión pedida" : `última revisión ${when}`;
+        return `<span class="scan-chip ${scan.status === "error" ? "warn-text" : ""}"><b>${escapeHtml(accountName(key))}</b> · ${escapeHtml(text)}</span>`;
+      }).join("");
+
+      const filter = $("listingsFilter").value;
+      let rows = items.filter(item => !accountSelect.value || item.account === accountSelect.value);
+      if (filter === "todo") rows = rows.filter(item => NEEDS_SOMETHING.has(item.recommendation) || item.pending_action);
+      if (filter === "active") rows = rows.filter(item => item.status === "in_stock");
+      rows.sort((a, b) => (NEEDS_SOMETHING.has(b.recommendation) - NEEDS_SOMETHING.has(a.recommendation)) || String(b.listed_on).localeCompare(String(a.listed_on)));
+
+      $("listingsTable").innerHTML = rows.length ? `<table class="listings-table">
+        <thead><tr><th>Anuncio</th><th>Cuenta</th><th>Estado</th><th>Publicado</th><th>Clics</th><th>Recomendación</th><th></th></tr></thead>
+        <tbody>${rows.map(item => {
+          const rec = item.recommendation || "none";
+          const pending = item.pending_action;
+          const button = pending
+            ? `<span class="muted">${escapeHtml(labels[pending.action] || pending.action)} en cola</span> <button data-listing-cancel="${pending.id}">Cancelar</button>`
+            : item.executable ? `<button class="${rec === "delete" ? "danger" : "primary"}" data-listing-key="${escapeHtml(item.key)}" data-listing-action="${escapeHtml(rec)}">${escapeHtml(labels[rec] || rec)}</button>` : "";
+          return `<tr>
+            <td><strong>${escapeHtml(item.title)}</strong><br><span class="muted">C$ ${escapeHtml(item.price ?? "")}${item.by_bot ? " · publicado por el bot" : ""}${item.in_groups ? " · también en grupos" : ""}</span></td>
+            <td>${escapeHtml(accountName(item.account))}</td>
+            <td><span class="status-tag status-${escapeHtml(item.status)}">${escapeHtml(LISTING_STATUS[item.status] || item.status)}</span></td>
+            <td>${escapeHtml(daysText(item.age_days))}<br><span class="muted">${escapeHtml(item.listed_on || "")}</span></td>
+            <td>${escapeHtml(item.clicks_14d ?? 0)}</td>
+            <td><span class="health-tag ${REC_TONE[rec] || "info"}">${escapeHtml(labels[rec] || rec)}</span><br><small class="muted">${escapeHtml(item.reason || "")}</small></td>
+            <td class="listing-actions">${button}</td>
+          </tr>`;
+        }).join("")}</tbody></table>`
+        : `<div class="review-empty">${items.length ? "Ningún anuncio con este filtro." : "Todavía no hay anuncios leídos. Pulsa \"Revisar ahora\" con las sesiones de Chrome abiertas."}</div>`;
+
+      document.querySelectorAll("[data-listing-action]").forEach(button => button.onclick = () => requestListingAction(button.dataset.listingKey, button.dataset.listingAction));
+      document.querySelectorAll("[data-listing-cancel]").forEach(button => button.onclick = async () => {
+        const result = await api("/api/listings/cancel", { method: "POST", body: JSON.stringify({ id: Number(button.dataset.listingCancel) }) });
+        listingsState = result.listings;
+        renderListings();
+      });
+
+      const covers = listingsState.covers || [];
+      const byFamily = {};
+      covers.forEach(cover => (byFamily[cover.family_key] ||= []).push(cover));
+      $("listingsCovers").innerHTML = covers.length ? Object.values(byFamily).map(group => {
+        const best = Math.max(...group.map(cover => cover.clicks_per_day));
+        const compared = group.length > 1;
+        return `<article class="cover-family">
+          <h4>${escapeHtml(group[0].family_label)}</h4>
+          <div class="cover-row">${group.map(cover => `<div class="cover-card ${compared && cover.clicks_per_day === best ? "cover-best" : ""}">
+            ${cover.image_url ? `<img src="${escapeHtml(cover.image_url)}" alt="Portada ${escapeHtml(cover.cover)}">` : `<div class="cover-missing">sin imagen</div>`}
+            <strong>${escapeHtml(cover.clicks_per_day)} clics/día</strong>
+            <span class="muted">${cover.listings} anuncio${cover.listings === 1 ? "" : "s"} · ${cover.clicks} clics · ${escapeHtml(cover.accounts.map(accountName).join(", "))}</span>
+            <small class="muted">${escapeHtml(cover.cover)}</small>
+          </div>`).join("")}</div>
+          ${compared ? "" : `<small class="muted">Todavía una sola portada: la comparación empieza con las próximas publicaciones.</small>`}
+        </article>`;
+      }).join("") : `<div class="review-empty">Todavía no hay anuncios del bot leídos para comparar portadas.</div>`;
+
+      const actions = listingsState.actions || [];
+      $("listingsActions").innerHTML = actions.length ? `<table>
+        <thead><tr><th>Pedida</th><th>Anuncio</th><th>Acción</th><th>Origen</th><th>Estado</th><th>Detalle</th></tr></thead>
+        <tbody>${actions.map(row => `<tr>
+          <td>${escapeHtml(shortDate(row.requested_at))}</td>
+          <td>${escapeHtml(row.title || "")}<br><span class="muted">${escapeHtml(accountName(row.account))}</span></td>
+          <td>${escapeHtml(labels[row.action] || row.action)}</td>
+          <td>${row.origin === "auto" ? "Automática" : "Aprobada por ti"}</td>
+          <td>${escapeHtml(ACTION_STATUS[row.status] || row.status)}</td>
+          <td class="muted">${escapeHtml(row.detail || "")}</td>
+        </tr>`).join("")}</tbody></table>` : `<div class="review-empty">Sin acciones todavía.</div>`;
+    }
+
+    async function requestListingAction(key, action) {
+      const item = (listingsState.listings || []).find(entry => entry.key === key);
+      const label = listingsState.labels?.[action] || action;
+      const warning = action === "delete" ? "\n\nEliminar no se puede deshacer." : action === "relist" ? "\n\nCuenta como una publicación nueva y respeta los límites de la cuenta." : "";
+      if (!confirm(`${label}: "${item?.title || ""}" (${accountName(item?.account)})?${warning}\n\nEl bot lo hará en su próxima vuelta, dentro de su horario.`)) return;
+      try {
+        const result = await api("/api/listings/action", { method: "POST", body: JSON.stringify({ key, action }) });
+        listingsState = result.listings;
+        renderListings();
+        toast(`${label} en cola`);
+      } catch (error) {
+        toast(error.message);
+      }
+    }
+
+    // --- Leads -------------------------------------------------------------------
+    let leadsState = { accounts: [], products: [], unanswered: [], scans: {} };
+
+    async function loadLeads() {
+      const payload = await api("/api/leads");
+      leadsState = payload.leads;
+      renderLeads();
+    }
+
+    function renderLeads() {
+      const accounts = Object.keys(state.accounts?.accounts || {});
+      const perAccount = Object.fromEntries((leadsState.accounts || []).map(row => [row.account, row]));
+      const sum = field => accounts.reduce((total, key) => total + (perAccount[key]?.[field] || 0), 0);
+      $("leadsMetrics").innerHTML = [
+        metric(sum("last_7"), "Con actividad en 7 días"),
+        metric(sum("last_14"), "Con actividad en 14 días"),
+        metric(sum("last_30"), "Con actividad en 30 días"),
+        metric(sum("total"), "Conversaciones leídas"),
+        metric(sum("unanswered"), "Sin ninguna respuesta (14 días)"),
+      ].join("");
+
+      const scans = leadsState.scans || {};
+      $("leadsScans").innerHTML = accounts.map(key => {
+        const scan = scans[key] || {};
+        const text = scan.status === "error" ? `error: ${scan.detail || scan.code || ""}` : scan.status === "ok" ? `última lectura ${shortDate(scan.updated_at)}` : "sin leer todavía";
+        return `<span class="scan-chip ${scan.status === "error" ? "warn-text" : ""}"><b>${escapeHtml(accountName(key))}</b> · ${escapeHtml(text)}</span>`;
+      }).join("");
+
+      const unanswered = leadsState.unanswered || [];
+      const anyRead = Object.keys(perAccount).length > 0;
+      $("leadsUnanswered").innerHTML = unanswered.length ? `<table>
+        <thead><tr><th>Último mensaje</th><th>Cuenta</th><th>Anuncio</th></tr></thead>
+        <tbody>${unanswered.map(row => `<tr>
+          <td>${escapeHtml(daysText(row.age_days))}<br><span class="muted">${escapeHtml(row.last_activity)}</span></td>
+          <td>${escapeHtml(accountName(row.account))}</td>
+          <td><strong>${escapeHtml(row.title)}</strong><br><span class="muted">${escapeHtml(row.label)}</span></td>
+        </tr>`).join("")}</tbody></table>`
+        : `<div class="review-empty">${anyRead ? "Nadie está esperando una primera respuesta." : "Todavía no hay conversaciones leídas."}</div>`;
+
+      $("leadsAccounts").innerHTML = `<table>
+        <thead><tr><th>Cuenta</th><th>7 días</th><th>14 días</th><th>30 días</th><th>Leídas en total</th><th>Sin ninguna respuesta (14 días)</th></tr></thead>
+        <tbody>${accounts.map(key => {
+          const row = perAccount[key] || {};
+          return `<tr>
+            <td><strong>${escapeHtml(accountName(key))}</strong></td>
+            <td>${row.last_7 || 0}</td>
+            <td>${row.last_14 || 0}</td>
+            <td>${row.last_30 || 0}</td>
+            <td>${row.total || 0}</td>
+            <td>${row.unanswered || 0}</td>
+          </tr>`;
+        }).join("")}</tbody></table>`;
+
+      $("leadsProducts").innerHTML = `<table>
+        <thead><tr><th>Producto</th><th>Leads</th>${accounts.map(key => `<th>${escapeHtml(accountName(key))}</th>`).join("")}<th>Clics</th><th>Leads por cada 100 clics</th></tr></thead>
+        <tbody>${(leadsState.products || []).map(row => `<tr>
+          <td><strong>${escapeHtml(row.label)}</strong>${row.focus ? ` <span class="health-tag info">Enfoque</span>` : ""}</td>
+          <td>${row.leads}</td>
+          ${accounts.map(key => `<td>${row.by_account[key] || 0}</td>`).join("")}
+          <td>${row.clicks}</td>
+          <td>${row.rate ?? "—"}</td>
+        </tr>`).join("")}</tbody></table>`;
+    }
+
     function showTab(name) {
       document.querySelectorAll(".tab").forEach(tab => tab.classList.add("hidden"));
       document.querySelectorAll("nav button").forEach(btn => btn.classList.toggle("active", btn.dataset.tab === name));
       $(name).classList.remove("hidden");
+      if (name === "listings") loadListings().catch(error => toast(error.message));
+      if (name === "leads") loadLeads().catch(error => toast(error.message));
     }
 
     document.querySelectorAll("nav button").forEach(btn => btn.onclick = () => showTab(btn.dataset.tab));
     $("refreshBtn").onclick = loadState;
+    $("listingsScanBtn").onclick = async () => {
+      const result = await api("/api/listings/scan", { method: "POST", body: JSON.stringify({ account: $("listingsAccount").value }) });
+      listingsState = result.listings;
+      renderListings();
+      toast("Revisión pedida: el bot leerá los anuncios en su próxima vuelta (dentro de su horario).");
+    };
+    $("leadsScanBtn").onclick = async () => {
+      try {
+        await api("/api/listings/scan", { method: "POST", body: JSON.stringify({ account: "" }) });
+        toast("Revisión pedida: el bot leerá los anuncios y la bandeja en su próxima vuelta (dentro de su horario).");
+      } catch (error) {
+        toast(error.message);
+      }
+    };
+    $("listingsAccount").addEventListener("change", renderListings);
+    $("listingsFilter").addEventListener("change", renderListings);
+    setInterval(() => {
+      if (!$("listings").classList.contains("hidden")) loadListings().catch(() => {});
+      if (!$("leads").classList.contains("hidden")) loadLeads().catch(() => {});
+    }, 20000);
     $("saveBtn").onclick = saveConfig;
     $("autoGenerateBtn").onclick = () => generateAutonomyWeek().catch(error => toast(error.message));
     const markRulesDirty = () => {

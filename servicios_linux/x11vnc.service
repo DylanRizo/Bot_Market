@@ -1,0 +1,15 @@
+[Unit]
+Description=Acceso VNC a la pantalla virtual :99 (solo por tunel SSH)
+After=xvfb.service
+Requires=xvfb.service
+
+[Service]
+Type=simple
+User=raul
+Environment=DISPLAY=:99
+ExecStart=/usr/bin/x11vnc -display :99 -forever -shared -nopw -localhost -rfbport 5900 -quiet
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

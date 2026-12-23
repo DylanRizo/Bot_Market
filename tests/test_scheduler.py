@@ -232,8 +232,68 @@ def test_generate_week_en_modo_supervisado_no_aprueba_nada(store, catalogo):
         assert item["approved"] is False
 
 
+def test_una_propuesta_vencida_sin_aprobar_se_cancela_y_se_vuelve_a_proponer(store, catalogo):
+    # Del 31 de octubre al 3 de noviembre dos propuestas sin aprobar de dias
+    # pasados seguian apartando sus fotos y el calendario quedo vacio.
+    from conftest import enqueue_job
+
+    familia = catalogo(familias=1)[0]
+    ayer = (datetime.now() - timedelta(days=1)).replace(hour=15, minute=0, second=0, microsecond=0)
+    vieja = enqueue_job(store, scheduled_at=ayer.isoformat(), family_key="familia0", status="planned", approved=False,
+                        dedupe_key="vencida", fingerprint="huella-vencida", job=dict(familia))
+    config = base_config(mode="semiautomatic", horizon_days=1, max_per_day=1, cooldown_days=0)
+    resultado = generate_week(store, config, start_date=date.today() + timedelta(days=1))
+    assert resultado["expired"] == 1 and resultado["created"] == 1
+    assert store.get_queue_item(vieja)["status"] == "cancelled"
+    nueva = [item for item in store.list_queue(statuses=["planned"]) if item["id"] != vieja]
+    assert [item["family_key"] for item in nueva] == ["familia0"]
+
+
+def test_una_propuesta_de_hoy_sin_aprobar_no_se_cancela(store):
+    from conftest import enqueue_job
+
+    hoy = datetime.now().replace(hour=0, minute=1, second=0, microsecond=0)
+    propuesta = enqueue_job(store, scheduled_at=hoy.isoformat(), status="planned", approved=False)
+    assert scheduler.expire_unapproved(store) == 0
+    assert store.get_queue_item(propuesta)["status"] == "planned"
+
+
 def test_generate_week_falla_claro_si_no_hay_productos(store, monkeypatch):
     monkeypatch.setattr(scheduler, "build_family_jobs", lambda *a, **k: [])
     monkeypatch.setattr(scheduler, "custom_rotation_jobs", lambda *a, **k: [])
     with pytest.raises(RuntimeError, match="No hay familias"):
         generate_week(store, base_config())
+
+
+def test_el_calendario_pone_primero_el_enfoque_y_deja_descansar_lo_que_no_da_leads(store, monkeypatch, photo):
+    # 9 de noviembre: tras borrar munequeras y tops sin interes, el calendario
+    # los volvio a proponer primero.
+    import marketplace_leads as leads
+    import marketplace_listings as listings
+    from marketplace_safety import save_safety
+
+    hoy = date.today()
+    jobs = [
+        {"name": nombre, "family_key": familia, "image_paths": [str(photo(familia))],
+         "excel": "ArticulosGenerados.xlsx", "images_root": "imagenes_productos"}
+        for nombre, familia in (("Munequeras", "munequeras"), ("Durags", "durags"), ("Medias", "calcetas"))
+    ]
+    monkeypatch.setattr(scheduler, "build_family_jobs", lambda *a, **k: list(jobs))
+    monkeypatch.setattr(scheduler, "custom_rotation_jobs", lambda *a, **k: [])
+    save_safety(store, {"warmup_enabled": False, "family_repeat_days": 0})
+    leads.save_rows(store, "cuenta1", [leads.parse_row(["Ana", "· Durag - Negro", "Hola", "2h"], hoy)])
+    listings.ensure_schema(store)
+    with store.connect() as connection:
+        connection.execute(
+            """INSERT INTO listings (key, account, title, family_key, status, listed_on, clicks_14d, first_seen,
+                                     last_seen, present)
+               VALUES ('m', 'cuenta1', 'Munequeras', 'munequeras', 'in_stock', ?, 1, ?, ?, 0)""",
+            ((hoy - timedelta(days=30)).isoformat(), hoy.isoformat(), hoy.isoformat()),
+        )
+
+    resultado = generate_week(store, base_config(horizon_days=3, max_per_day=1, cooldown_days=0),
+                              start_date=hoy + timedelta(days=1))
+
+    cola = sorted(store.list_queue(), key=lambda item: item["scheduled_at"])
+    assert [item["family_key"] for item in cola] == ["calcetas", "durags"]
+    assert resultado["resting"] == ["Munequeras deportivas"]

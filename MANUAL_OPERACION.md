@@ -154,10 +154,15 @@ En `Automatizacion > Fotos definidas por producto y cuenta` marcas las miniatura
 que usara cada producto en cada cuenta y pulsas `Guardar reglas`. Se aplica al
 siguiente calendario; lo ya programado conserva sus fotos.
 
-Debajo de las miniaturas aparece `Orden de subida` (con 2 o mas fotos marcadas):
-mueve cada foto con las flechas `←` `→`. **La primera es la portada** y ese es el
-orden en que se suben a Facebook. Las fotos que marcas despues se agregan al
-final. El orden es propio de cada producto y cuenta.
+Debajo de las miniaturas esta la casilla `Orden manual`:
+
+- **Apagada (automatico):** cada publicacion nueva de ese producto abre con la
+  foto siguiente, asi se prueban todas las portadas.
+- **Encendida:** aparecen las fotos marcadas con las flechas `←` `→`. **La primera
+  es la portada** y ese es el orden en que se suben a Facebook. Las fotos que
+  marcas despues se agregan al final.
+
+El orden es propio de cada producto y cuenta.
 
 El bot calcula una huella SHA-256 del **contenido** de cada foto:
 
@@ -202,8 +207,9 @@ generan de dos maneras:
 ### SGI La Comarca + Google Drive (recomendada)
 
 Descrita en el [README](README.md#conexion-con-el-sgi-y-google-drive-opcional).
-Con `Bot activo` encendido el trabajador sincroniza cada hora (a los 10 minutos
-si la ultima vez fallo) y no arma una semana con existencias viejas si no puede
+Con `Bot activo` encendido el trabajador sincroniza cada hora dentro del horario
+(a los 10 minutos si la ultima vez fallo) y cada 6 horas fuera de el (a la hora
+si fallo), para no gastar las horas gratuitas del SGI. No arma una semana con existencias viejas si no puede
 sincronizar. Solo publica lo que tiene stock y precio unico de venta; los
 productos descartados aparecen en el panel con su motivo. Justo antes de cada
 anuncio vuelve a comprobar stock, precio y fotos contra el SGI y omite el
@@ -225,17 +231,31 @@ Los archivos locales de esta integracion (`.sgi_integration_key.bin`,
 
 ### Fotos locales de respaldo
 
-Si un producto no tiene fotos en Drive, el bot usa las de la carpeta local
-`imagenes_productos/<CODIGO>/` (hasta 10, ordenadas por nombre). Si no hay en
-ninguno de los dos sitios, el producto se descarta con `NO_PHOTOS`.
+Si un producto no tiene fotos en Drive, el bot usa las de
+`imagenes_productos/_fotos_locales/<FAMILIA-COLOR>/` (por ejemplo `CMP-NEG`),
+nombradas `CODIGO - descripcion - 001.jpg` y ordenadas por ese numero (hasta 10).
+En instalaciones sin consolidar se usa la carpeta del codigo anterior. Si no hay
+en ninguno de los sitios, el producto se descarta con `NO_PHOTOS`. Las carpetas
+`imagenes_productos/<FAMILIA-COLOR>/foto_N.jpg` las arma la sincronizacion: no
+se editan a mano.
 
-## Descripciones con IA
+## Titulos, descripciones y etiquetas
 
-Opcional; sin clave el bot usa redaccion comercial local. Se configura desde el
-panel (`/api/ai/configure`): la clave se guarda cifrada con DPAPI en
-`.openai_key.bin`, ligada al usuario de Windows, y no se copia a otra
-computadora. El modelo por defecto sale de `OPENAI_MODEL`. Tambien se lee
-`OPENAI_API_KEY` si esta definida.
+Cada publicacion del calendario se redacta distinta (`marketplace_copy.py`):
+vocabulario propio de cada producto, varias formas de cada parte del texto y el
+orden de los colores cambia. Entre 24 versiones se elige la que menos se parece
+a lo publicado en los ultimos 45 dias por cualquier cuenta y a los titulos que
+siguen en Facebook. Precio, colores, tallas y ubicacion salen siempre del SGI.
+
+### IA para descripciones y etiquetas
+
+Opcional y apagada por defecto: se enciende en `Automatizacion > Usar IA en
+descripciones y etiquetas`. La IA recibe los textos parecidos ya publicados para
+no repetirlos; si falla, se publica con el texto del bot. Los titulos los arma
+siempre el bot. La clave se configura desde el panel (`/api/ai/configure`): se
+guarda cifrada con DPAPI en `.openai_key.bin`, ligada al usuario de Windows, y no
+se copia a otra computadora. El modelo por defecto sale de `OPENAI_MODEL`.
+Tambien se lee `OPENAI_API_KEY` si esta definida.
 
 ## Herramientas de linea de comandos
 

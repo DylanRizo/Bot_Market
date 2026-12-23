@@ -253,3 +253,102 @@ def test_publicada_limpia_el_detalle_del_fallo_anterior(store, worker_env):
     store.update_queue_item(queue_id, detail="Fallo el job 0: algo")
     store.mark_published(queue_id)
     assert store.get_queue_item(queue_id)["detail"] == "Publicada en Marketplace."
+
+
+def test_el_trabajador_deja_su_numero_de_proceso(tmp_path):
+    import os
+
+    archivo = tmp_path / "worker.pid"
+    worker.register_pid(archivo)
+    assert archivo.read_text(encoding="utf-8") == str(os.getpid())
+
+
+def test_cierra_solo_el_chrome_que_abrio_el_bot(monkeypatch):
+    import marketplace_scheduler_worker as worker
+
+    monkeypatch.setattr(worker, "_BOT_OPENED", {})
+    abiertos = {"127.0.0.1:9223"}  # Chrome de Dylan ya abierto por la persona
+    monkeypatch.setattr(worker, "chrome_status", lambda address: (address in abiertos, "Chrome"))
+    monkeypatch.setattr(
+        worker.marketplace_platform, "open_chrome", lambda account, port, profile: abiertos.add(f"127.0.0.1:{port}")
+    )
+    monkeypatch.setattr(worker.time, "sleep", lambda seconds: None)
+
+    assert worker.ensure_chrome("sebastian", {"debugger_address": "127.0.0.1:9222"})[0]
+    assert worker.ensure_chrome("Dylan", {"debugger_address": "127.0.0.1:9223"})[0]
+    cerrados = []
+    assert worker.release_idle_chrome(lambda address: cerrados.append(address) or True) == ["sebastian"]
+    assert cerrados == ["127.0.0.1:9222"]
+    # Ya cerrado: la siguiente vuelta no intenta nada.
+    assert worker.release_idle_chrome(lambda address: cerrados.append(address) or True) == []
+
+
+def test_cerrar_chrome_que_no_responde_no_falla():
+    import marketplace_scheduler_worker as worker
+
+    assert worker.close_chrome("127.0.0.1:1") is False
+
+
+def test_cerrar_chrome_se_conecta_sin_origin(monkeypatch):
+    """Chrome rechaza con 403 las conexiones con encabezado Origin (asi fallo el 22 de octubre)."""
+    import io
+    import json as json_module
+
+    import websocket
+
+    import marketplace_scheduler_worker as worker
+
+    pedidos = {}
+
+    class Conexion:
+        def send(self, texto):
+            pedidos["enviado"] = json_module.loads(texto)
+
+        def recv(self):
+            return "{}"
+
+        def close(self):
+            pass
+
+    def conectar(url, **opciones):
+        pedidos["opciones"] = opciones
+        return Conexion()
+
+    monkeypatch.setattr(worker.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(
+        b'{"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/x"}'))
+    monkeypatch.setattr(websocket, "create_connection", conectar)
+    assert worker.close_chrome("127.0.0.1:9222") is True
+    assert pedidos["opciones"]["suppress_origin"] is True
+    assert pedidos["enviado"]["method"] == "Browser.close"
+
+
+def test_si_chrome_no_abre_la_publicacion_se_pospone_no_se_bloquea(store, monkeypatch):
+    import marketplace_scheduler_worker as worker
+    from conftest import enqueue_job
+
+    queue_id = enqueue_job(store, scheduled_at="2020-01-01T09:00:00")
+    monkeypatch.setattr(worker, "check_can_publish", lambda store, account: (True, "", "", ""))
+    monkeypatch.setattr(worker, "preflight", lambda item, cfg: (False, "BROWSER_NOT_READY", "Chrome no responde"))
+    worker.run_item(store, store.claim_due(), {"mode": "autonomous", "retry_delay_minutes": 30})
+    item = store.get_queue_item(queue_id)
+    assert item["status"] == "queued" and item["next_attempt_at"] > "2020"
+    assert [alert["code"] for alert in store.list_alerts()] == ["BROWSER_NOT_READY"]
+
+
+def test_una_vuelta_trabada_deja_la_pila_en_el_registro_y_cierra(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = tmp_path / "trabado.py"
+    script.write_text(
+        "import sys, time\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n"
+        "import marketplace_scheduler_worker as w\n"
+        "w.arm_hang_guard(1)\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60)
+    assert result.returncode != 0
+    assert "Timeout" in result.stderr and "trabado.py" in result.stderr
