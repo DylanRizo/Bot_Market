@@ -13,6 +13,7 @@ from PIL import Image
 
 from marketplace_ai_descriptions import DEFAULT_MODEL, DEFAULT_TONE, generate_product_tags, generate_sales_description, sanitize_tags
 from marketplace_copy import Copy, build_copy, similarity
+from marketplace_runtime import local_path
 
 
 SCRATCH_DIR = Path(__file__).resolve().parent
@@ -185,7 +186,7 @@ def validated_override_images(value: str) -> list[str]:
         raise ValueError("Las fotos modificadas deben ser una lista.")
     resolved: list[str] = []
     for raw_path in raw_paths[:10]:
-        path = Path(str(raw_path)).expanduser().resolve()
+        path = local_path(str(raw_path)).expanduser().resolve()
         if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
             raise FileNotFoundError(f"Foto modificada no encontrada: {path}")
         try:

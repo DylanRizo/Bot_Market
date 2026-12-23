@@ -1,0 +1,20 @@
+[Unit]
+Description=MarketplaceBot - trabajador programado
+After=network-online.target xvfb.service
+Wants=network-online.target
+Requires=xvfb.service
+
+[Service]
+Type=simple
+User=raul
+WorkingDirectory=/home/raul/bot
+Environment=DISPLAY=:99
+EnvironmentFile=-/home/raul/.config/marketplacebot/env
+ExecStart=/home/raul/bot/ejecutar_trabajador_linux.sh
+Restart=always
+RestartSec=60
+StandardOutput=append:/home/raul/bot/marketplace_scheduler_worker.log
+StandardError=append:/home/raul/bot/marketplace_scheduler_worker.log
+
+[Install]
+WantedBy=multi-user.target

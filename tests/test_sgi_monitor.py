@@ -195,10 +195,69 @@ def test_pulse_runs_orders_only_when_the_worker_is_free(store):
         return True
 
     pending = Mock(side_effect=[1, 0])
-    assert worker.monitor_pulse(store, send, pending) == "idle"
+    assert worker.monitor_pulse(store, send, pending) == "orders"
     assert calls == [True, True]  # pulso normal y entrega inmediata del resultado
+    calls.clear()
+    assert worker.monitor_pulse(store, send, Mock(return_value=0)) == "idle"
     calls.clear()
     with worker.WORK_LOCK:
         assert worker.monitor_pulse(store, send, Mock(return_value=5)) == "busy"
     assert calls == [False]
     assert not worker.WORK_LOCK.locked()
+
+
+# --- ritmo del pulso: dejar dormir a Render y Neon ---------------------------
+
+def test_el_pulso_deja_dormir_a_neon_y_a_render():
+    import marketplace_scheduler_worker as worker
+
+    pacer = worker.PulsePacer()
+    in_hours = pacer.next_wait("idle", True, 0)
+    off_hours = pacer.next_wait("idle", False, 0)
+    assert in_hours > 5 * 60  # Neon se suspende a los 5 minutos
+    assert in_hours < 15 * 60  # Render sigue despierto en horario
+    assert off_hours > 15 * 60  # de noche duermen los dos
+
+
+def test_tras_una_orden_atiende_rapido_y_luego_vuelve_al_ritmo_normal():
+    import marketplace_scheduler_worker as worker
+
+    pacer = worker.PulsePacer()
+    assert pacer.next_wait("orders", False, 1000) == worker.MONITOR_ACTIVE_SECONDS
+    assert pacer.next_wait("idle", False, 1060) == worker.MONITOR_ACTIVE_SECONDS
+    later = 1000 + worker.MONITOR_ACTIVE_WINDOW_SECONDS
+    assert pacer.next_wait("idle", False, later) == worker.MONITOR_OFF_HOURS_SECONDS
+
+
+@pytest.mark.parametrize("result", ["error", "busy"])
+def test_insiste_con_tope_si_el_sgi_despierta_o_el_bot_esta_ocupado(result):
+    import marketplace_scheduler_worker as worker
+
+    pacer = worker.PulsePacer()
+    waits = [pacer.next_wait(result, False, 0) for _ in range(worker.MONITOR_MAX_RETRIES + 1)]
+    assert waits == [worker.MONITOR_RETRY_SECONDS] * worker.MONITOR_MAX_RETRIES + [worker.MONITOR_OFF_HOURS_SECONDS]
+    pacer.next_wait(result, True, 0)
+    assert pacer.next_wait("idle", True, 0) == worker.MONITOR_IN_HOURS_SECONDS
+    assert pacer.next_wait(result, True, 0) == worker.MONITOR_RETRY_SECONDS  # un exito renueva los intentos
+
+
+def test_el_hilo_espera_lo_que_marca_el_horario(store, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    import marketplace_scheduler_worker as worker
+
+    waits, done = [], threading.Event()
+
+    class Stop:
+        def wait(self, seconds):
+            waits.append(seconds)
+            done.set()
+            return True
+
+    monkeypatch.setattr(worker, "monitor_pulse", lambda current: "idle")
+    monkeypatch.setattr(worker, "schedule_window", lambda config: (False, None))
+    monkeypatch.setattr(worker, "threading", SimpleNamespace(Event=Stop, Thread=threading.Thread))
+    worker.start_monitor_thread(store)
+    assert done.wait(5)
+    assert waits == [worker.MONITOR_OFF_HOURS_SECONDS]

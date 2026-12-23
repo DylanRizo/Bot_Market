@@ -58,7 +58,15 @@ const main = document.querySelector('[role="main"]');
 if (!main) return null;
 const text = el => (el.textContent || '').trim();
 // El punto va en su propio elemento, entre el texto del nombre y el del titulo.
-const isMark = el => text(el) === '·' && el.nextSibling && el.nextSibling.nodeType === 3 && el.nextSibling.textContent.trim();
+const isMark = el => {
+  if (text(el) !== '·') return false;
+  const sibling = el.nextSibling;
+  if (sibling && sibling.nodeType === 3 && sibling.textContent.trim()) return true;
+  // Desde diciembre de 2026 Facebook pone el titulo en su propio elemento,
+  // no como texto suelto detras del punto.
+  const element = el.nextElementSibling;
+  return !!(element && text(element));
+};
 const marks = [...main.querySelectorAll('span')].filter(isMark);
 const rows = [];
 const seen = new Set();
@@ -69,7 +77,20 @@ for (const mark of marks) {
   if (!seen.has(row)) { seen.add(row); rows.push(row); }
 }
 if (arguments[0] && rows.length) rows[rows.length - 1].scrollIntoView({block: 'end'});
-return rows.map(row => (row.innerText || '').split('\n').map(line => line.trim()).filter(Boolean));
+return rows.map(row => {
+  const lines = (row.innerText || '').split('\n').map(line => line.trim()).filter(Boolean);
+  // El punto quedo en su propia linea: se une al titulo para conservar la forma
+  // "nombre / punto+titulo / mensaje / fecha" que espera parse_row.
+  const joined = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i] === '·' && i + 1 < lines.length) { joined.push('· ' + lines[i + 1]); i++; }
+    else joined.push(lines[i]);
+  }
+  // Los no leidos traen delante una linea de estado ("Unread") que desplaza el
+  // resto: la fila empieza de verdad en el nombre, justo antes del punto.
+  const marca = joined.findIndex(line => line.charCodeAt(0) === 183);
+  return marca > 1 ? joined.slice(marca - 1) : joined;
+});
 """
 
 WEEKDAYS = {
