@@ -3,7 +3,7 @@ import json
 import unittest
 
 import pytest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import MagicMock, Mock, patch
 
 import marketplace_leads
@@ -206,42 +206,168 @@ def test_pulse_runs_orders_only_when_the_worker_is_free(store):
     assert not worker.WORK_LOCK.locked()
 
 
+# --- consulta ligera: preguntar sin despertar a Neon -------------------------
+
+def answer(data):
+    return Mock(return_value=io.BytesIO(json.dumps({"data": data}).encode()))
+
+
+def test_la_consulta_ligera_pregunta_sin_enviar_el_estado():
+    response = answer({"syncNow": True})
+    assert monitor.ask_sync_needed("https://sgi.example.com", "x" * 43, open_request=response) is True
+    request = response.call_args.args[0]
+    assert request.full_url == "https://sgi.example.com" + monitor.PENDING_PATH
+    assert (request.get_method(), request.data) == ("GET", None)
+    assert request.get_header("Authorization") == "Bearer " + "x" * 43
+    assert monitor.ask_sync_needed("https://sgi.example.com", "x" * 43, open_request=answer({"syncNow": False})) is False
+
+
+def test_la_consulta_ligera_tolera_un_sgi_anterior_y_rechaza_respuestas_raras():
+    def failing(code):
+        return Mock(side_effect=monitor.urllib.error.HTTPError("https://sgi.example.com", code, "", {}, None))
+
+    assert monitor.ask_sync_needed("https://sgi.example.com", "x" * 43, open_request=failing(404)) is False
+    with pytest.raises(SgiError) as rejected:
+        monitor.ask_sync_needed("https://sgi.example.com", "x" * 43, open_request=failing(401))
+    assert rejected.value.code == "MONITOR_HTTP_401"
+    with pytest.raises(SgiError):
+        monitor.ask_sync_needed("https://sgi.example.com", "x" * 43, open_request=answer({"syncNow": "si"}))
+
+
+def test_sin_control_remoto_no_se_pregunta(monkeypatch):
+    ask = Mock(return_value=True)
+    monkeypatch.setattr(monitor, "ask_sync_needed", ask)
+    monkeypatch.setenv(monitor.MONITOR_KEY_ENV, "x" * 43)
+    settings = {"sgi": {"base_url": "https://sgi.example.com", "monitor": {"enabled": True}}}
+    monkeypatch.setattr(monitor, "load_settings", lambda: settings)
+    assert monitor.configured_sync_needed() is False
+    ask.assert_not_called()
+    settings["sgi"]["monitor"]["control_enabled"] = True
+    assert monitor.configured_sync_needed() is True
+
+
+@pytest.mark.parametrize("value,seconds", [(5, 300), (30, 1800), (None, 300), (0, 300), (31, 300), (True, 300), ("5", 300)])
+def test_intervalo_de_consulta_configurable(monkeypatch, value, seconds):
+    monkeypatch.setattr(monitor, "load_settings", lambda: {"sgi": {"monitor": {"check_minutes": value}}})
+    assert monitor.check_interval_seconds() == seconds
+    monkeypatch.setattr(monitor, "load_settings", dict)
+    assert monitor.check_interval_seconds() == 300
+
+
 # --- ritmo del pulso: dejar dormir a Render y Neon ---------------------------
 
-def test_el_pulso_deja_dormir_a_neon_y_a_render():
+class Bot:
+    """Corre el monitor con un reloj simulado y anota cada contacto con el SGI."""
+
+    def __init__(self, monkeypatch, start, check_minutes=5):
+        import marketplace_scheduler_worker as worker
+
+        self.worker, self.now, self.contacts, self.busy = worker, start, [], False
+        self.pulse, self.check = (lambda: "idle"), (lambda: "quiet")
+        self.pacer = worker.PulsePacer()
+        self._origin = start
+        bot = self
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return bot.now
+
+        monkeypatch.setattr(worker, "datetime", Clock)
+        monkeypatch.setattr(worker.time, "monotonic", lambda: (bot.now - bot._origin).total_seconds())
+        monkeypatch.setattr(worker, "WORK_LOCK", Mock(locked=lambda: bot.busy))
+        monkeypatch.setattr(worker, "check_interval_seconds", lambda: check_minutes * 60)
+        monkeypatch.setattr(worker, "monitor_pulse", lambda store: bot._contact("pulso", bot.pulse))
+        monkeypatch.setattr(worker, "monitor_check", lambda: bot._contact("consulta", bot.check))
+
+    def _contact(self, kind, reply):
+        self.contacts.append((kind, self.now.astimezone(self.worker.MONITOR_TIMEZONE).strftime("%H:%M")))
+        return reply()
+
+    def run(self, minutes):
+        end = self.now + timedelta(minutes=minutes)
+        self.contacts.clear()
+        while self.now < end:
+            self.now += timedelta(seconds=self.worker.monitor_step(None, self.pacer))
+        return list(self.contacts)
+
+
+def managua(hour, minute=0):
+    return datetime(2027, 1, 4, hour, minute, tzinfo=timezone(timedelta(hours=-6)))
+
+
+def test_de_dia_un_pulso_cada_media_hora_y_consultas_cada_cinco_minutos(monkeypatch):
+    bot = Bot(monkeypatch, managua(10))
+    assert bot.run(35) == [("pulso", "10:00")] + [("consulta", f"10:{m:02}") for m in (5, 10, 15, 20, 25)] + [("pulso", "10:30")]
+
+
+def test_con_treinta_minutos_no_hay_consultas_intermedias(monkeypatch):
+    bot = Bot(monkeypatch, managua(10), check_minutes=30)
+    assert bot.run(61) == [("pulso", "10:00"), ("pulso", "10:30"), ("pulso", "11:00")]
+
+
+def test_de_noche_no_llama_y_despierta_con_un_pulso(monkeypatch):
+    bot = Bot(monkeypatch, managua(22, 50))
+    assert bot.run(9 * 60 + 11) == [("pulso", "22:50"), ("consulta", "22:55"), ("pulso", "08:00")]
+
+
+def test_con_una_orden_envia_el_pulso_y_atiende_rapido_sin_mas_pulsos(monkeypatch):
+    bot = Bot(monkeypatch, managua(10))
+    bot.run(1)
+    bot.check, bot.pulse = (lambda: "sync" if len(bot.contacts) == 1 else "quiet"), (lambda: "orders")
+    contacts = bot.run(12)
+    assert contacts[:2] == [("consulta", "10:05"), ("pulso", "10:05")]
+    assert contacts[2:7] == [("consulta", f"10:{m:02}") for m in (6, 7, 8, 9, 10)]
+    assert contacts[7:] == [("consulta", "10:15")]
+
+
+def test_ocupado_espera_sin_llamar_y_recoge_las_ordenes_al_quedar_libre(monkeypatch):
+    bot = Bot(monkeypatch, managua(10))
+    bot.busy, bot.pulse = True, lambda: "busy"
+    assert bot.run(10) == [("pulso", "10:00")]
+    bot.busy, bot.pulse = False, lambda: "idle"
+    assert bot.run(1) == [("pulso", "10:10")]
+
+
+@pytest.mark.parametrize("action,kind", [("pulse", "pulso"), ("check", "consulta")])
+def test_insiste_con_tope_si_el_sgi_no_contesta(monkeypatch, action, kind):
+    bot = Bot(monkeypatch, managua(10))
+    if action == "check":
+        bot.run(1)
+    start = bot.now
+    setattr(bot, action, lambda: "error")
+    contacts = bot.run(5)
+    assert [name for name, _ in contacts[:4]] == [kind] * (1 + bot.worker.MONITOR_MAX_RETRIES)
+    assert (bot.now - start) >= timedelta(minutes=5)
+
+
+def test_una_llave_rechazada_no_despierta_a_neon_cada_cinco_minutos(monkeypatch):
+    bot = Bot(monkeypatch, managua(10))
+    bot.pulse = bot.check = lambda: "rejected"
+    assert bot.run(61) == [("pulso", "10:00"), ("pulso", "10:30"), ("pulso", "11:00")]
+
+
+@pytest.mark.parametrize("code,result", [("MONITOR_HTTP_401", "rejected"), ("MONITOR_HTTP_403", "rejected"),
+                                         ("MONITOR_HTTP_503", "error"), ("MONITOR_UNAVAILABLE", "error")])
+def test_distingue_llave_rechazada_de_sgi_caido(store, monkeypatch, code, result):
     import marketplace_scheduler_worker as worker
 
-    pacer = worker.PulsePacer()
-    in_hours = pacer.next_wait("idle", True, 0)
-    off_hours = pacer.next_wait("idle", False, 0)
-    assert in_hours > 5 * 60  # Neon se suspende a los 5 minutos
-    assert in_hours < 15 * 60  # Render sigue despierto en horario
-    assert off_hours > 15 * 60  # de noche duermen los dos
+    failure = Mock(side_effect=SgiError(code, "detalle"))
+    assert worker.monitor_pulse(store, failure, Mock(return_value=0)) == result
+    monkeypatch.setattr(worker, "configured_sync_needed", failure)
+    assert worker.monitor_check() == result
 
 
-def test_tras_una_orden_atiende_rapido_y_luego_vuelve_al_ritmo_normal():
+def test_limites_de_la_pausa_nocturna():
     import marketplace_scheduler_worker as worker
 
-    pacer = worker.PulsePacer()
-    assert pacer.next_wait("orders", False, 1000) == worker.MONITOR_ACTIVE_SECONDS
-    assert pacer.next_wait("idle", False, 1060) == worker.MONITOR_ACTIVE_SECONDS
-    later = 1000 + worker.MONITOR_ACTIVE_WINDOW_SECONDS
-    assert pacer.next_wait("idle", False, later) == worker.MONITOR_OFF_HOURS_SECONDS
+    assert worker.pause_seconds_left(managua(22, 59)) == 0
+    assert worker.pause_seconds_left(managua(23)) == 9 * 3600
+    assert worker.pause_seconds_left(managua(0)) == 8 * 3600
+    assert worker.pause_seconds_left(managua(8)) == 0
 
 
-@pytest.mark.parametrize("result", ["error", "busy"])
-def test_insiste_con_tope_si_el_sgi_despierta_o_el_bot_esta_ocupado(result):
-    import marketplace_scheduler_worker as worker
-
-    pacer = worker.PulsePacer()
-    waits = [pacer.next_wait(result, False, 0) for _ in range(worker.MONITOR_MAX_RETRIES + 1)]
-    assert waits == [worker.MONITOR_RETRY_SECONDS] * worker.MONITOR_MAX_RETRIES + [worker.MONITOR_OFF_HOURS_SECONDS]
-    pacer.next_wait(result, True, 0)
-    assert pacer.next_wait("idle", True, 0) == worker.MONITOR_IN_HOURS_SECONDS
-    assert pacer.next_wait(result, True, 0) == worker.MONITOR_RETRY_SECONDS  # un exito renueva los intentos
-
-
-def test_el_hilo_espera_lo_que_marca_el_horario(store, monkeypatch):
+def test_el_hilo_espera_lo_que_marca_cada_vuelta(store, monkeypatch):
     import threading
     from types import SimpleNamespace
 
@@ -255,9 +381,8 @@ def test_el_hilo_espera_lo_que_marca_el_horario(store, monkeypatch):
             done.set()
             return True
 
-    monkeypatch.setattr(worker, "monitor_pulse", lambda current: "idle")
-    monkeypatch.setattr(worker, "schedule_window", lambda config: (False, None))
+    monkeypatch.setattr(worker, "monitor_step", lambda current, pacer: 123)
     monkeypatch.setattr(worker, "threading", SimpleNamespace(Event=Stop, Thread=threading.Thread))
     worker.start_monitor_thread(store)
     assert done.wait(5)
-    assert waits == [worker.MONITOR_OFF_HOURS_SECONDS]
+    assert waits == [123]

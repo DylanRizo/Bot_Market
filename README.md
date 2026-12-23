@@ -170,8 +170,8 @@ publica sin garantia de ningun tipo.
 
 El trabajador local puede enviar al SGI el estado de las cuentas, los interesados,
 las recomendaciones y el calendario. La vista se encuentra en **Bot Marketplace**.
-El pulso se envía cada 10 minutos dentro del horario de publicación y cada hora
-fuera de él, incluso cuando las publicaciones están pausadas.
+El pulso se envía cada 30 minutos de 8:00 a 23:00 (hora de Nicaragua), incluso
+cuando las publicaciones están pausadas. De noche el monitor no llama al SGI.
 
 En **Configuración → Integraciones** del SGI, crea una llave de sincronización del
 bot y elige un identificador estable para esta instalación. Copia ese identificador
@@ -209,12 +209,23 @@ El pulso corre en un hilo propio, también mientras el trabajador publica.
 Ocupado, solo informa qué publica y entrega resultados; las órdenes nuevas se
 reciben en un pulso posterior, con el trabajador libre.
 
-Una orden puede tardar hasta 10 minutos en llegar dentro del horario y hasta una
-hora fuera de él. Tras la primera, el bot pregunta cada minuto durante 5 minutos.
-Es a propósito: Render y Neon cobran sus horas gratuitas mientras están
-despiertos, y un pulso cada 30 segundos no los dejaba dormir nunca. Si el SGI no
-contesta porque está despertando, se reintenta tres veces con un minuto de
-separación. Desde el SGI se puede cambiar el
+Entre pulsos, el bot pregunta cada 5 minutos si hay órdenes. El SGI contesta de
+memoria, sin despertar a Neon, y el bot envía un pulso solo si hace falta. Tras
+recibir una orden pregunta cada minuto durante 5 minutos. Render y Neon cobran sus
+horas gratuitas mientras están despiertos; por eso el pulso completo es menos
+frecuente y de noche no hay ninguno. Una orden sin entregar vence a las 2 horas:
+las enviadas entre las 23:00 y las 6:00 no llegan.
+
+`sgi.monitor.check_minutes` cambia ese intervalo (de 1 a 30 minutos) sin reiniciar
+el trabajador. Con `30` no hay preguntas intermedias y Render también puede dormir
+de día. Un SGI anterior, sin esa consulta, recibe solo los pulsos completos:
+actualiza primero el SGI.
+
+Si el SGI no contesta porque está despertando, se reintenta tres veces con un
+minuto de separación. Una llave vencida o revocada se reintenta cada media hora.
+Un trabajador reiniciado de noche espera a las 8:00 para enviar su primer pulso.
+
+Desde el SGI se puede cambiar el
 horario de publicación (días, horas, máximo diario y separación), mover una
 publicación pendiente o publicarla ya, siempre dentro del horario y los límites
 de seguridad.
