@@ -4,6 +4,7 @@
     "monitor": {
       "enabled": false,
       "control_enabled": false,
+      "check_minutes": 5,
       "instance_key": "comarca-local-01",
       "instance_name": "Marketplace local"
     }

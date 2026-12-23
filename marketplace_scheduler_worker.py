@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -9,7 +10,7 @@ import sys
 import threading
 import time
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, time as clock_time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,12 @@ from marketplace_safety import load_safety
 from marketplace_scheduler import apply_photo_order, generate_week, load_config, schedule_window
 from marketplace_storage import DEFAULT_DB, MarketplaceStore, now_iso
 from sgi_client import SgiError
-from sgi_monitor import pending_result_count, send_configured_snapshot
+from sgi_monitor import (
+    check_interval_seconds,
+    configured_sync_needed,
+    pending_result_count,
+    send_configured_snapshot,
+)
 
 
 SCRATCH_DIR = Path(__file__).resolve().parent
@@ -762,11 +768,18 @@ def register_pid(path: Path = WORKER_PID_PATH) -> None:
 
 
 # Neon duerme tras 5 minutos sin consultas y Render tras 15 sin trafico, y sus
-# planes gratuitos cobran por hora despierta. Con un pulso cada 30 segundos no
-# dormian nunca. En horario se usan 10 minutos (Render sigue despierto y responde
-# en seguida); fuera de horario, una hora, para que duerman los dos.
-MONITOR_IN_HOURS_SECONDS = 10 * 60
-MONITOR_OFF_HOURS_SECONDS = 60 * 60
+# planes gratuitos cobran por hora despierta. El pulso completo escribe en Neon,
+# asi que va cada 30 minutos; entre medias se pregunta si hay ordenes, y el SGI
+# contesta de memoria. De noche no se le llama.
+MONITOR_FULL_SECONDS = 30 * 60
+# Misma pausa que muestra el SGI. Nicaragua no cambia de hora, y con el
+# desplazamiento fijo no hace falta tzdata en Windows.
+MONITOR_TIMEZONE = timezone(timedelta(hours=-6))
+MONITOR_PAUSE_START = clock_time(23, 0)
+MONITOR_PAUSE_END = clock_time(8, 0)
+# La espera nocturna va por tramos: si el equipo se suspende, el reloj interno se
+# detiene y una sola espera larga terminaria tarde.
+MONITOR_PAUSE_STEP_SECONDS = 10 * 60
 # Tras recibir una orden hay alguien usando el SGI: se atiende rapido un rato.
 MONITOR_ACTIVE_SECONDS = 60
 MONITOR_ACTIVE_WINDOW_SECONDS = 5 * 60
@@ -780,11 +793,17 @@ MONITOR_TIMEOUT_SECONDS = 45
 WORK_LOCK = threading.Lock()
 
 
+def monitor_failure(exc: SgiError) -> str:
+    # Una llave vencida o revocada no se arregla insistiendo, y cada intento
+    # rechazado despierta a Neon.
+    return "rejected" if exc.code in {"MONITOR_HTTP_401", "MONITOR_HTTP_403"} else "error"
+
+
 def monitor_pulse(store: MarketplaceStore, send=None, pending=None) -> str:
     """Un pulso al SGI. Ocupado, solo informa; libre, recibe y ejecuta ordenes.
 
-    Devuelve "idle", "orders" (ejecuto ordenes), "busy", "off" o "error"; de eso
-    depende cuanto se espera hasta el siguiente pulso."""
+    Devuelve "idle", "orders" (ejecuto ordenes), "busy", "off", "error" o
+    "rejected"; de eso depende cuanto se espera hasta el siguiente contacto."""
     # Se resuelven al llamar: las pruebas reemplazan el envio real.
     send = send or send_configured_snapshot
     pending = pending or pending_result_count
@@ -806,7 +825,7 @@ def monitor_pulse(store: MarketplaceStore, send=None, pending=None) -> str:
         return "orders" if executed else "idle"
     except SgiError as exc:
         log(f"No se pudo enviar el pulso del monitor: {exc.code}")
-        return "error"
+        return monitor_failure(exc)
     except Exception as exc:  # noqa: BLE001 - el monitor no debe detener al trabajador.
         log(f"No se pudo preparar el pulso del monitor: {type(exc).__name__}")
         return "error"
@@ -815,34 +834,82 @@ def monitor_pulse(store: MarketplaceStore, send=None, pending=None) -> str:
             WORK_LOCK.release()
 
 
+def monitor_check() -> str:
+    """Pregunta al SGI si hace falta un pulso: "sync", "quiet", "error" o "rejected"."""
+    try:
+        return "sync" if configured_sync_needed(timeout=MONITOR_TIMEOUT_SECONDS) else "quiet"
+    except SgiError as exc:
+        log(f"No se pudo consultar si hay ordenes del SGI: {exc.code}")
+        return monitor_failure(exc)
+    except Exception as exc:  # noqa: BLE001 - el monitor no debe detener al trabajador.
+        log(f"No se pudo preparar la consulta de ordenes: {type(exc).__name__}")
+        return "error"
+
+
+def pause_seconds_left(moment: datetime) -> int:
+    """Segundos hasta el fin de la pausa nocturna; 0 si no estamos en ella."""
+    local = moment.astimezone(MONITOR_TIMEZONE)
+    if MONITOR_PAUSE_END <= local.time() < MONITOR_PAUSE_START:
+        return 0
+    end = datetime.combine(local.date(), MONITOR_PAUSE_END, MONITOR_TIMEZONE)
+    if local.time() >= MONITOR_PAUSE_START:
+        end += timedelta(days=1)
+    return max(1, math.ceil((end - local).total_seconds()))
+
+
 class PulsePacer:
-    """Decide cuanto esperar hasta el siguiente pulso segun como fue el anterior."""
+    """Decide que contacto toca con el SGI y cuanto esperar hasta el siguiente."""
 
     def __init__(self) -> None:
         self._retries = 0
         self._active_until = 0.0
+        self._full_due: float | None = None
+        self._wanted = False
 
-    def next_wait(self, result: str, in_hours: bool, now: float) -> int:
+    def rest(self) -> None:
+        """Pausa nocturna: al terminar, lo primero es un pulso completo."""
+        self.__init__()
+
+    def next_action(self, worker_busy: bool, now: float) -> str:
+        if self._full_due is None or now >= self._full_due:
+            return "full"
+        if self._wanted:
+            # Ocupado no recibiria las ordenes: se espera sin llamar al SGI.
+            return "wait" if worker_busy else "full"
+        return "check"
+
+    def next_wait(self, action: str, result: str, check_seconds: int, now: float) -> int:
+        if action == "wait":
+            return MONITOR_ACTIVE_SECONDS
+        if result == "error" and self._retries < MONITOR_MAX_RETRIES:
+            self._retries += 1
+            return MONITOR_RETRY_SECONDS
+        self._retries = 0
+        if result == "sync":
+            self._wanted = True
+            return 0
+        if action == "full" or result == "rejected":
+            self._full_due = now + MONITOR_FULL_SECONDS
+            # Las ordenes que hubiera se reciben en cuanto el trabajador termine.
+            self._wanted = result == "busy"
+        if result == "rejected":
+            return MONITOR_FULL_SECONDS
         if result == "orders":
             self._active_until = now + MONITOR_ACTIVE_WINDOW_SECONDS
-        # Ocupado, el SGI no entrega ordenes: se vuelve a preguntar pronto, con
-        # el mismo tope que un fallo para no quedarse insistiendo.
-        if result in {"error", "busy"}:
-            if self._retries < MONITOR_MAX_RETRIES:
-                self._retries += 1
-                return MONITOR_RETRY_SECONDS
-        self._retries = 0
-        if result != "error" and now < self._active_until:
+        if self._wanted or (result != "error" and now < self._active_until):
             return MONITOR_ACTIVE_SECONDS
-        return MONITOR_IN_HOURS_SECONDS if in_hours else MONITOR_OFF_HOURS_SECONDS
+        return max(1, min(check_seconds, math.ceil((self._full_due or now) - now)))
 
 
-def in_schedule_hours(store: MarketplaceStore) -> bool:
-    try:
-        return schedule_window(load_config(store))[0]
-    except Exception as exc:  # noqa: BLE001 - sin horario legible, el pulso sigue vivo.
-        log(f"No pude leer el horario para el pulso: {type(exc).__name__}")
-        return True
+def monitor_step(store: MarketplaceStore, pacer: PulsePacer) -> int:
+    """Una vuelta del monitor; devuelve los segundos hasta la siguiente."""
+    resting = pause_seconds_left(datetime.now(timezone.utc))
+    if resting:
+        pacer.rest()
+        return min(resting, MONITOR_PAUSE_STEP_SECONDS)
+    action = pacer.next_action(WORK_LOCK.locked(), time.monotonic())
+    result = monitor_pulse(store) if action == "full" else monitor_check() if action == "check" else ""
+    return pacer.next_wait(action, result, check_interval_seconds(), time.monotonic())
 
 
 def start_monitor_thread(store: MarketplaceStore) -> threading.Event:
@@ -851,10 +918,8 @@ def start_monitor_thread(store: MarketplaceStore) -> threading.Event:
     pacer = PulsePacer()
 
     def loop() -> None:
-        while True:
-            result = monitor_pulse(store)
-            if stop.wait(pacer.next_wait(result, in_schedule_hours(store), time.monotonic())):
-                return
+        while not stop.wait(monitor_step(store, pacer)):
+            pass
 
     threading.Thread(target=loop, name="sgi-monitor", daemon=True).start()
     return stop

@@ -28,6 +28,11 @@ MONITOR_SECRET_PATH = SCRATCH_DIR / ".sgi_monitor_key.bin"
 MONITOR_KEY_ENV = "SGI_MONITOR_KEY"
 INSTANCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{8,64}")
 SYNC_PATH = "/api/v1/integrations/marketplace-bot/sync"
+PENDING_PATH = "/api/v1/integrations/marketplace-bot/pending"
+# Cada cuantos minutos se pregunta por ordenes entre pulsos completos. Con 30 no
+# hay preguntas intermedias, porque a esa hora ya toca un pulso.
+DEFAULT_CHECK_MINUTES = 5
+MAX_CHECK_MINUTES = 30
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -168,6 +173,51 @@ def build_snapshot(store: MarketplaceStore, config: dict[str, Any]) -> dict[str,
     }
 
 
+def _exchange(
+    request: urllib.request.Request,
+    open_request: Callable[..., Any] | None,
+    timeout: float,
+) -> dict[str, Any]:
+    opener = open_request or urllib.request.build_opener(NoRedirect()).open
+    try:
+        with opener(request, timeout=timeout) as response:
+            payload = json.loads(response.read(65536))
+    except urllib.error.HTTPError as exc:
+        raise SgiError(f"MONITOR_HTTP_{exc.code}", "El SGI rechazó el pulso.") from None
+    except (OSError, ValueError):
+        raise SgiError("MONITOR_UNAVAILABLE", "El SGI no confirmó el pulso del monitor.") from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+        raise SgiError("MONITOR_RESPONSE", "El SGI devolvió una respuesta inesperada.")
+    return payload["data"]
+
+
+def ask_sync_needed(
+    base_url: str,
+    key: str,
+    *,
+    open_request: Callable[..., Any] | None = None,
+    timeout: float = 5,
+) -> bool:
+    """Consulta ligera: sin novedades, el SGI responde de memoria y Neon sigue dormido."""
+    if not KEY_PATTERN.fullmatch(key):
+        raise SgiError("NOT_CONFIGURED", "Configura la llave del monitor.")
+    request = urllib.request.Request(
+        validate_base_url(base_url) + PENDING_PATH,
+        headers={"Accept": "application/json", "Authorization": f"Bearer {key}"},
+        method="GET",
+    )
+    try:
+        sync_now = _exchange(request, open_request, timeout).get("syncNow")
+    except SgiError as exc:
+        if exc.code == "MONITOR_HTTP_404":
+            # Un SGI anterior no tiene esta consulta: queda el pulso de cada media hora.
+            return False
+        raise
+    if not isinstance(sync_now, bool):
+        raise SgiError("MONITOR_RESPONSE", "El SGI devolvió una respuesta inesperada.")
+    return sync_now
+
+
 def send_snapshot(
     base_url: str,
     key: str,
@@ -188,7 +238,7 @@ def send_snapshot(
     body = {
         "instanceKey": instance_key,
         "instanceName": instance_name,
-        "botVersion": "monitor-control-2" if control_enabled else "monitor-2",
+        "botVersion": "monitor-control-3" if control_enabled else "monitor-2",
         "snapshot": snapshot,
     }
     if control_enabled:
@@ -207,17 +257,7 @@ def send_snapshot(
         },
         method="POST",
     )
-    opener = open_request or urllib.request.build_opener(NoRedirect()).open
-    try:
-        with opener(request, timeout=timeout) as response:
-            payload = json.loads(response.read(65536))
-    except urllib.error.HTTPError as exc:
-        raise SgiError(f"MONITOR_HTTP_{exc.code}", "El SGI rechazó el pulso.") from None
-    except (OSError, ValueError):
-        raise SgiError("MONITOR_UNAVAILABLE", "El SGI no confirmó el pulso del monitor.") from None
-    if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
-        raise SgiError("MONITOR_RESPONSE", "El SGI devolvió una respuesta inesperada.")
-    commands = payload["data"].get("pendingCommands")
+    commands = _exchange(request, open_request, timeout).get("pendingCommands")
     if not isinstance(commands, list) or len(commands) > 25 or any(not isinstance(item, dict) for item in commands):
         raise SgiError("MONITOR_RESPONSE", "El SGI devolvió una lista de órdenes inesperada.")
     if not (control_enabled and accept_commands) and commands:
@@ -230,6 +270,30 @@ def save_monitor_key(key: str) -> None:
     if not KEY_PATTERN.fullmatch(value):
         raise ValueError("La llave del monitor debe tener 43 caracteres válidos.")
     save_secret("sgi_monitor_key", MONITOR_SECRET_PATH, value, "Marketplace bot SGI monitor key")
+
+
+def _monitor_key() -> str:
+    return os.environ.get(MONITOR_KEY_ENV, "").strip() or load_secret("sgi_monitor_key", MONITOR_SECRET_PATH)
+
+
+def check_interval_seconds() -> int:
+    """Se lee en cada vuelta: cambiarlo no exige reiniciar el trabajador."""
+    try:
+        minutes = load_settings()["sgi"]["monitor"]["check_minutes"]
+    except Exception:  # noqa: BLE001 - sin ajuste legible rige el valor normal.
+        minutes = DEFAULT_CHECK_MINUTES
+    if not isinstance(minutes, int) or isinstance(minutes, bool) or not 1 <= minutes <= MAX_CHECK_MINUTES:
+        minutes = DEFAULT_CHECK_MINUTES
+    return minutes * 60
+
+
+def configured_sync_needed(*, timeout: float = 5) -> bool:
+    settings = load_settings().get("sgi") or {}
+    monitor = settings.get("monitor") or {}
+    # Sin control remoto no hay ordenes que esperar.
+    if not isinstance(monitor, dict) or monitor.get("enabled") is not True or monitor.get("control_enabled") is not True:
+        return False
+    return ask_sync_needed(str(settings.get("base_url") or ""), _monitor_key(), timeout=timeout)
 
 
 def pending_result_count(store: MarketplaceStore) -> int:
@@ -254,7 +318,7 @@ def send_configured_snapshot(
     monitor = settings.get("monitor") or {}
     if not isinstance(monitor, dict) or monitor.get("enabled") is not True:
         return False
-    key = os.environ.get(MONITOR_KEY_ENV, "").strip() or load_secret("sgi_monitor_key", MONITOR_SECRET_PATH)
+    key = _monitor_key()
     instance_key = str(monitor.get("instance_key") or "").strip()
     control_enabled = monitor.get("control_enabled") is True
     results = []
