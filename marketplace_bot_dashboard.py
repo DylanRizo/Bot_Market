@@ -19,7 +19,7 @@ import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import pandas as pd
 
@@ -64,7 +64,7 @@ from sgi_client import (
     load_settings as load_integration_settings,
     save_integration_key,
 )
-from sgi_sync import group_label
+from sgi_sync import group_label, photo_groups
 
 
 SCRATCH_DIR = Path(__file__).resolve().parent
@@ -103,6 +103,11 @@ def json_load(path: Path, fallback: Any) -> Any:
         return fallback
 
 
+def photo_group_labels(codes: Iterable[str]) -> list[dict[str, str]]:
+    """Una entrada por modelo y color: la foto no depende de la talla."""
+    return [{"group": group, "color": group_label(group)} for group in photo_groups(codes)]
+
+
 def sgi_status() -> dict[str, Any]:
     """Estado de la conexion con el SGI y Drive. Nunca incluye la llave."""
     settings = load_integration_settings()
@@ -118,9 +123,13 @@ def sgi_status() -> dict[str, Any]:
             "catalog_items": report.get("catalog_items", 0),
             "generated_at": report.get("generated_at"),
             "local_photos": report.get("local_photos", []),
+            "local_photo_groups": photo_group_labels(report.get("local_photos", [])),
             "price_issues": report.get("price_issues", []),
             "publishable": report.get("publishable", []),
             "without_photos": report.get("without_photos", []),
+            "without_photo_groups": photo_group_labels(
+                entry.get("code", "") for entry in report.get("without_photos", [])
+            ),
         },
         "state": STORE.worker_state("sgi_sync"),
     }

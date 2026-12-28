@@ -345,7 +345,9 @@ def test_sincronizar_devuelve_el_reporte(sgi_aislado, monkeypatch):
     import marketplace_scheduler_worker as worker
 
     reporte = {"generated_at": "2026-09-12T10:00:00", "publishable": ["CMP-NEG-M"], "price_issues": [],
-               "without_photos": [{"code": "BOL-NEG-U", "old_code": ""}], "local_photos": []}
+               "without_photos": [{"code": "BOL-NEG-U", "old_code": ""}, {"code": "ENL-BLA-M", "old_code": None},
+                                  {"code": "ENL-BLA-S", "old_code": None}],
+               "local_photos": ["LEG-GRI-L", "LEG-GRI-M"]}
 
     def sincroniza(store):
         dashboard.SGI_REPORT_PATH.write_text(json.dumps(reporte), encoding="utf-8")
@@ -357,3 +359,7 @@ def test_sincronizar_devuelve_el_reporte(sgi_aislado, monkeypatch):
     sgi = json.loads(cuerpo)["sgi"]["report"]
     assert sgi["publishable"] == ["CMP-NEG-M"]
     assert sgi["without_photos"][0]["code"] == "BOL-NEG-U"
+    # La foto es por modelo y color: las tallas no se repiten.
+    assert [entry["group"] for entry in sgi["without_photo_groups"]] == ["BOL-NEG", "ENL-BLA"]
+    assert sgi["without_photo_groups"][1]["color"] == "Blanco"
+    assert [entry["group"] for entry in sgi["local_photo_groups"]] == ["LEG-GRI"]
