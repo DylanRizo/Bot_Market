@@ -683,10 +683,12 @@ def run_once(store: MarketplaceStore) -> bool:
         return False
     if sgi_configured() and sgi_sync_due(store, in_hours=schedule_window(config)[0]):
         try:
+            from sgi_sync import photo_groups
+
             report = refresh_from_sgi(store)
             log(
                 f"Sincronizado con el SGI: {len(report['publishable'])} publicables, "
-                f"{len(report['price_issues'])} con precio dudoso, {len(report['without_photos'])} sin foto."
+                f"{len(report['price_issues'])} con precio dudoso, {len(photo_groups(entry['code'] for entry in report['without_photos']))} modelos sin foto."
             )
         except Exception as exc:
             code = sgi_failure_code(exc)

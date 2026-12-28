@@ -550,21 +550,23 @@
         sync.status === "error" && sync.detail ? `<p class="muted">${escapeHtml(sync.detail)}</p>` : "",
         sgi.drive_error ? `<p class="muted">Google Drive: ${escapeHtml(sgi.drive_error)}</p>` : "",
       ].join("");
-      const withoutPhotos = report.without_photos || [];
+      // La foto es por modelo y color: la misma sirve para todas las tallas.
+      const missingGroups = report.without_photo_groups || [];
       const byFamily = {};
-      withoutPhotos.forEach(entry => {
-        const prefix = String(entry.code || "").split("-")[0];
+      missingGroups.forEach(entry => {
+        const prefix = String(entry.group || "").split("-")[0];
         const family = (state.autonomy?.families || []).find(item => (item.sku_prefixes || []).some(value => value.startsWith(prefix + "-")));
         const label = family?.label || prefix;
-        (byFamily[label] ||= []).push(entry.code);
+        (byFamily[label] ||= []).push(entry);
       });
-      $("sgiSummaryBadge").textContent = `${(report.publishable || []).length} listos · ${withoutPhotos.length} sin foto`;
+      const missingText = missingGroups.length === 1 ? "falta la foto de 1 modelo" : `faltan fotos de ${missingGroups.length} modelos`;
+      $("sgiSummaryBadge").textContent = `${(report.publishable || []).length} listos · ${missingGroups.length ? missingText : "todos con foto"}`;
       const lists = [
         block("Precio dudoso: no se publican", report.price_issues || [], entry => `${entry.code} (${entry.detail})`),
-        Object.keys(byFamily).length
-          ? `<div class="alert-row"><div><strong>Con stock pero sin foto (${withoutPhotos.length}) — no se pueden publicar</strong><ul class="plain-list">${Object.entries(byFamily).map(([label, codes]) => `<li><b>${escapeHtml(label)}</b>: ${codes.length} variantes <span class="muted">(${escapeHtml(codes.join(", "))})</span></li>`).join("")}</ul></div></div>`
+        missingGroups.length
+          ? `<div class="alert-row"><div><strong>Con stock pero sin foto (${missingGroups.length}) — no se pueden publicar</strong><br><span class="muted">Se cuenta por modelo y color: la misma foto sirve para todas las tallas.</span><ul class="plain-list">${Object.entries(byFamily).map(([label, entries]) => `<li><b>${escapeHtml(label)}</b>: ${entries.map(entry => `${escapeHtml(entry.color)} <span class="muted">(${escapeHtml(entry.group)})</span>`).join(", ")}</li>`).join("")}</ul></div></div>`
           : "",
-        block("Con foto local mientras marketing sube la de Drive", report.local_photos || [], code => code),
+        block("Con foto local mientras marketing sube la de Drive", report.local_photo_groups || [], entry => entry.group),
       ].join("");
       $("sgiLists").innerHTML = problems + (lists || (report.generated_at ? `<p class="muted">Todo lo que tiene stock está listo para publicarse.</p>` : ""));
     }

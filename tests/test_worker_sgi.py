@@ -71,6 +71,14 @@ def claim(store, job: dict) -> dict:
 
 # --- clasificacion con el reporte --------------------------------------------
 
+def test_sin_foto_avisa_por_modelo_y_no_por_talla():
+    report = {**REPORT, "without_photos": [{"code": f"ENL-{color}-{talla}", "old_code": None}
+                                           for color in ("BLA", "NEG") for talla in ("L", "M", "S")]}
+    ok, code, detail = revalidate_from_report(report, ["ENL-"])
+    assert (ok, code) == (False, "NO_PHOTOS")
+    assert detail.endswith(": ENL-BLA, ENL-NEG.")
+
+
 def test_clasifica_la_familia_con_el_reporte():
     assert revalidate_from_report(REPORT, ["CMP-NEG-"])[:2] == (True, "")
     ok, code, detail = revalidate_from_report(REPORT, ["CMP-BLA-"])

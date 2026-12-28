@@ -129,6 +129,12 @@ def group_label(group: str) -> str:
     return COLOR_NAMES.get(color_code, color_code.capitalize())
 
 
+def photo_groups(codes: Iterable[str]) -> list[str]:
+    """Modelos y colores de unas variantes, sin repetir: la misma foto sirve para
+    todas las tallas, asi que ``ENL-BLA-S`` y ``ENL-BLA-M`` cuentan una vez."""
+    return list(dict.fromkeys(product_group(code) for code in codes if code))
+
+
 def load_mapping(path: Path = MAPPING_PATH) -> dict[str, str]:
     if not path.is_file():
         return {}
@@ -370,7 +376,7 @@ def revalidate_from_report(report: dict[str, Any], sku_prefixes: Iterable[str]) 
         return False, "PRICE_ISSUE", f"{issues[0].get('detail') or 'Precio dudoso en el SGI'}: {codes}."
     missing = [entry for entry in report.get("without_photos", []) if matches(entry.get("code", ""))]
     if missing:
-        codes = ", ".join(entry["code"] for entry in missing[:5])
+        codes = ", ".join(photo_groups(entry["code"] for entry in missing)[:5])
         return False, "NO_PHOTOS", f"Con stock pero sin fotos en Drive ni locales: {codes}."
     return False, "OUT_OF_STOCK", "Sin stock en el SGI para este producto."
 
@@ -432,7 +438,7 @@ def main() -> None:
     print(
         f"Catalogo del SGI: {report['catalog_items']} | publicables: {len(report['publishable'])} "
         f"(Drive {len(report['drive_photos'])}, locales {len(report['local_photos'])}) | "
-        f"precio dudoso: {len(report['price_issues'])} | sin foto: {len(report['without_photos'])}"
+        f"precio dudoso: {len(report['price_issues'])} | modelos sin foto: {len(photo_groups(entry['code'] for entry in report['without_photos']))}"
     )
 
 
