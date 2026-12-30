@@ -31,7 +31,9 @@ SERVICE_ACCOUNT_PATH = SCRATCH_DIR / "cuenta_servicio_google.json"
 CACHE_DIR = SCRATCH_DIR / "sgi_drive_cache"
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 FOLDER_MIME = "application/vnd.google-apps.folder"
-MAX_PHOTOS_PER_GROUP = 10
+# Mas que las 10 de un anuncio: asi una foto nueva no deja fuera a otra que ya
+# usa un anuncio programado. ``sgi_sync`` elige cuales van en cada anuncio.
+MAX_PHOTOS_PER_GROUP = 30
 
 TITLE_PATTERN = re.compile(
     r"^(?P<code>[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+) - (?P<description>.+?) - (?P<number>\d{1,3})\.(?P<extension>[A-Za-z0-9]+)$"

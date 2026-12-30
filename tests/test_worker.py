@@ -1,6 +1,7 @@
 """Pruebas del trabajador, sobre todo la regla que evita anuncios duplicados."""
 from __future__ import annotations
 
+import json
 import subprocess
 from types import SimpleNamespace
 
@@ -32,12 +33,12 @@ def worker_env(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "preflight", lambda item, cfg: (True, "", "navegador listo"))
 
     def set_subprocess(returncode: int, output: str = "", crea_intencion: str | None = None,
-                       timeout: bool = False):
+                       timeout: bool = False, salida_error=""):
         def fake_run(command, **kwargs):
             if crea_intencion:
                 (intents / f"{crea_intencion}.json").write_text("{}", encoding="utf-8")
             if timeout:
-                raise subprocess.TimeoutExpired(command, 600, output=output, stderr="")
+                raise subprocess.TimeoutExpired(command, 600, output=output, stderr=salida_error)
             return subprocess.CompletedProcess(command, returncode, output, "")
 
         monkeypatch.setattr(worker.subprocess, "run", fake_run)
@@ -92,6 +93,18 @@ def test_fallo_tras_pulsar_publish_bloquea_y_no_reintenta(store, worker_env):
 def test_timeout_al_publicar_bloquea_aunque_no_haya_intencion(store, worker_env):
     queue_id = enqueue_job(store, scheduled_at="2020-01-01T09:00:00")
     worker_env.set_subprocess(0, "quedo colgado", timeout=True)
+    item = store.claim_due()
+
+    worker.run_item(store, item, config("autonomous"))
+
+    resultado = store.get_queue_item(queue_id)
+    assert resultado["status"] == "blocked"
+    assert resultado["next_attempt_at"] is None
+
+
+def test_timeout_en_linux_con_bytes_no_tumba_al_trabajador(store, worker_env):
+    queue_id = enqueue_job(store, scheduled_at="2020-01-01T09:00:00")
+    worker_env.set_subprocess(124, output=b"abriendo\xc3\xb3", timeout=True, salida_error=None)
     item = store.claim_due()
 
     worker.run_item(store, item, config("autonomous"))
@@ -273,14 +286,63 @@ def test_cierra_solo_el_chrome_que_abrio_el_bot(monkeypatch):
         worker.marketplace_platform, "open_chrome", lambda account, port, profile: abiertos.add(f"127.0.0.1:{port}")
     )
     monkeypatch.setattr(worker.time, "sleep", lambda seconds: None)
+    limpiados = []
+    monkeypatch.setattr(worker, "close_extra_tabs", lambda address: limpiados.append(address) or 0)
 
     assert worker.ensure_chrome("sebastian", {"debugger_address": "127.0.0.1:9222"})[0]
     assert worker.ensure_chrome("Dylan", {"debugger_address": "127.0.0.1:9223"})[0]
+    # Las pestanas del Chrome que abrio la persona no se tocan.
+    assert limpiados == ["127.0.0.1:9222"]
     cerrados = []
     assert worker.release_idle_chrome(lambda address: cerrados.append(address) or True) == ["sebastian"]
     assert cerrados == ["127.0.0.1:9222"]
     # Ya cerrado: la siguiente vuelta no intenta nada.
     assert worker.release_idle_chrome(lambda address: cerrados.append(address) or True) == []
+
+
+def chrome_con_pestanas(monkeypatch, pestanas):
+    """Chrome simulado: responde /json/list y quita las pestanas que se cierran."""
+    import io
+
+    import marketplace_scheduler_worker as worker
+
+    def abrir(url, timeout=0):
+        if "/json/close/" in url:
+            quitar = url.rsplit("/", 1)[-1]
+            pestanas[:] = [p for p in pestanas if p["id"] != quitar]
+            return io.BytesIO(b"Target is closing")
+        return io.BytesIO(json.dumps(pestanas).encode())
+
+    monkeypatch.setattr(worker.urllib.request, "urlopen", abrir)
+    monkeypatch.setattr(worker.time, "sleep", lambda seconds: None)
+    return worker
+
+
+def test_deja_una_sola_pestana_de_marketplace(monkeypatch):
+    base = "https://www.facebook.com/marketplace"
+    pestanas = [{"id": "form", "type": "page", "url": base + "/create/item"}]
+    pestanas += [{"id": f"p{n}", "type": "page", "url": base} for n in range(34)]
+    pestanas.append({"id": "sw", "type": "service_worker", "url": base})
+    worker = chrome_con_pestanas(monkeypatch, pestanas)
+    assert worker.close_extra_tabs("127.0.0.1:9225") == 34
+    assert [p["id"] for p in pestanas] == ["p0", "sw"]
+
+
+def test_una_sola_pestana_no_se_cierra(monkeypatch):
+    pestanas = [{"id": "x", "type": "page", "url": "https://www.facebook.com/login"}]
+    worker = chrome_con_pestanas(monkeypatch, pestanas)
+    assert worker.close_extra_tabs("127.0.0.1:9225") == 0
+    assert len(pestanas) == 1
+
+
+def test_si_no_puede_ver_las_pestanas_sigue_adelante(monkeypatch):
+    import marketplace_scheduler_worker as worker
+
+    def falla(*args, **kwargs):
+        raise OSError("sin respuesta")
+
+    monkeypatch.setattr(worker.urllib.request, "urlopen", falla)
+    assert worker.close_extra_tabs("127.0.0.1:9225") == 0
 
 
 def test_cerrar_chrome_que_no_responde_no_falla():

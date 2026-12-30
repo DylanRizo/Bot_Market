@@ -16,6 +16,7 @@ Reglas (decididas por el propietario):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -44,6 +45,8 @@ LOCAL_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
 DEFAULT_LOCATION = "Managua, Nicaragua"
 MAX_PHOTOS = 10
 STAGING_NAME = ".sgi-sync-tmp"
+# Que numero tiene cada foto (por contenido) en la carpeta de su color.
+PHOTO_NUMBERS_NAME = ".sgi-numeros-fotos.json"
 # Fotos propias guardadas en la PC, por codigo nuevo. Las carpetas de grupo de
 # al lado (CMP-NEG/foto_1.jpg) las arma esta sincronizacion y se reemplazan.
 LOCAL_PHOTOS_NAME = "_fotos_locales"
@@ -199,6 +202,69 @@ def current_photos(group: str, images_root: Path = IMAGES_ROOT) -> list[Path]:
     return sorted(photos, key=lambda path: int(re.sub(r"\D", "", path.stem) or 0))
 
 
+class PhotoNumbers:
+    """Numero fijo de cada foto dentro de su carpeta, reconocida por su contenido.
+
+    Los anuncios programados y las fotos elegidas por cuenta guardan la ruta
+    (``BOL-ROJ/foto_1.webp``). Numerarlas por su posicion en Drive hacia que una
+    foto nueva corriera a las demas: el anuncio se quedaba sin foto o salia con
+    otra (28 de diciembre). El numero de una foto retirada no se vuelve a usar.
+    """
+
+    def __init__(self, images_root: Path) -> None:
+        self._root = images_root
+        self.path = images_root / PHOTO_NUMBERS_NAME
+        self._groups: dict[str, dict[str, str]] = {}
+        try:
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        if isinstance(saved, dict):
+            for group, names in saved.items():
+                if isinstance(names, dict):
+                    self._groups[str(group)] = {str(digest): str(name) for digest, name in names.items()}
+
+    @staticmethod
+    def _number(name: str) -> int:
+        return int(re.sub(r"\D", "", Path(name).stem) or 0)
+
+    def _known(self, group: str) -> dict[str, str]:
+        known = self._groups.setdefault(group, {})
+        # Las fotos que ya estan en la carpeta mandan: su ruta puede estar en uso.
+        for path in current_photos(group, self._root):
+            if path.name not in known.values():
+                known.setdefault(_file_digest(path), path.name)
+        return known
+
+    def assign(self, group: str, sources: Iterable[Path]) -> list[tuple[Path, str]]:
+        """Pares (foto, nombre) en el orden recibido, sin repetir contenido.
+
+        Las primeras ``MAX_PHOTOS`` son las del anuncio; de las demas solo quedan
+        las que ya tenian numero, por si un anuncio programado las usa.
+        """
+        known = self._known(group)
+        last = max((self._number(name) for name in known.values()), default=0)
+        assigned: list[tuple[Path, str]] = []
+        seen: set[str] = set()
+        for source in sources:
+            digest = _file_digest(source)
+            if digest in seen or (len(assigned) >= MAX_PHOTOS and digest not in known):
+                continue
+            seen.add(digest)
+            if digest not in known:
+                last += 1
+                known[digest] = f"foto_{last}{source.suffix.lower()}"
+            assigned.append((source, known[digest]))
+        return assigned
+
+    def save(self) -> None:
+        _write_json_atomic(self.path, self._groups)
+
+
+def _file_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _write_json_atomic(path: Path, payload: Any) -> None:
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -239,6 +305,7 @@ def run_sync(
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir()
+    numbers = PhotoNumbers(images_root)
 
     try:
         for item in items:
@@ -276,11 +343,10 @@ def run_sync(
                     continue
                 folder = staging / group
                 folder.mkdir()
-                names = []
-                for index, source in enumerate(sources[:MAX_PHOTOS], start=1):
-                    name = f"foto_{index}"
-                    shutil.copy2(source, folder / f"{name}{source.suffix.lower()}")
-                    names.append(name)
+                photos = numbers.assign(group, sources)
+                for source, file_name in photos:
+                    shutil.copy2(source, folder / file_name)
+                names = [Path(file_name).stem for _source, file_name in photos[:MAX_PHOTOS]]
                 staged[group] = names
             rows.append(
                 {
@@ -299,6 +365,8 @@ def run_sync(
             report["publishable"].append(item.code)
             report[origin].append(item.code)
 
+        # Primero los numeros: si se corta aqui, ninguna foto cambia de nombre.
+        numbers.save()
         # Las carpetas de fotos se reemplazan una por una, ya completas: el
         # trabajador nunca encuentra una carpeta a medio copiar.
         for folder in sorted(staging.iterdir()):

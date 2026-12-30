@@ -89,6 +89,8 @@ def chrome_status(address: str) -> tuple[bool, str]:
 # Recien encendida la PC, Chrome tarda en responder; 20 segundos no alcanzaban
 # (22 de octubre: dos publicaciones bloqueadas a las 9:40).
 CHROME_START_SECONDS = 90
+# Espera maxima a que Chrome termine de recuperar las pestanas anteriores.
+TABS_SETTLE_SECONDS = 45
 # Si Chrome no abre, la publicacion se pospone en vez de bloquearse.
 BROWSER_RETRY_MINUTES = 15
 # Una vuelta del trabajador (publicar, leer anuncios, sincronizar) dura minutos.
@@ -135,6 +137,50 @@ def release_idle_chrome(close: Any = close_chrome) -> list[str]:
     return closed
 
 
+def page_tabs(address: str) -> list[dict[str, Any]]:
+    with urllib.request.urlopen(f"http://{address}/json/list", timeout=5) as response:
+        targets = json.loads(response.read().decode("utf-8", errors="replace"))
+    return [target for target in targets if target.get("type") == "page" and target.get("id")]
+
+
+def close_extra_tabs(address: str) -> int:
+    """Deja una sola pestana en un Chrome recien abierto por el bot. Devuelve cuantas cerro.
+
+    Los perfiles que reabren la sesion anterior (necesario para no perder la
+    entrada a Facebook) recuperan todas sus pestanas y cada apertura suma otra:
+    con 30 o mas, conectarse pasaba de 120 segundos (29 de diciembre).
+    """
+    try:
+        deadline = time.monotonic() + TABS_SETTLE_SECONDS
+        tabs = page_tabs(address)
+        stable = 0
+        # Chrome responde antes de terminar de recuperar las pestanas.
+        while time.monotonic() < deadline and stable < 2:
+            time.sleep(2)
+            current = page_tabs(address)
+            stable = stable + 1 if current and len(current) == len(tabs) else 0
+            tabs = current
+        if len(tabs) < 2:
+            return 0
+        keep = next(
+            (tab for tab in tabs if str(tab.get("url") or "").rstrip("/") == marketplace_platform.MARKETPLACE_URL),
+            tabs[0],
+        )
+    except Exception as exc:  # noqa: BLE001 - limpiar pestanas nunca debe impedir publicar
+        log(f"No pude revisar las pestanas de {address}: {exc}")
+        return 0
+    closed = 0
+    for tab in tabs:
+        if tab["id"] == keep["id"]:
+            continue
+        try:
+            with urllib.request.urlopen(f"http://{address}/json/close/{tab['id']}", timeout=5):
+                closed += 1
+        except Exception:  # noqa: BLE001 - una pestana que no cierra no frena a las demas
+            pass
+    return closed
+
+
 def ensure_chrome(account_key: str, account: dict[str, Any]) -> tuple[bool, str]:
     address = str(account.get("debugger_address") or "")
     ok, detail = chrome_status(address)
@@ -154,6 +200,9 @@ def ensure_chrome(account_key: str, account: dict[str, Any]) -> tuple[bool, str]
         ok, detail = chrome_status(address)
         if ok:
             _BOT_OPENED[account_key] = address
+            closed = close_extra_tabs(address)
+            if closed:
+                log(f"Cerre {closed} pestanas sobrantes de {account_key}.")
             return True, f"Chrome reiniciado: {detail}"
     return False, detail
 
@@ -578,9 +627,11 @@ def run_item(store: MarketplaceStore, item: dict[str, Any], config: dict[str, An
         # El aviso de timeout viene de la excepcion, no de lo que imprimio el hijo:
         # hay que arrastrarlo como bandera o la salida parece un fallo cualquiera.
         timed_out = True
-        output = (exc.stdout or "") + (exc.stderr or "")
-        if isinstance(output, bytes):
-            output = output.decode("utf-8", errors="replace")
+        # En Linux la excepcion trae bytes aunque se pida texto, y None si no hubo salida.
+        output = "".join(
+            part.decode("utf-8", errors="replace") if isinstance(part, bytes) else (part or "")
+            for part in (exc.stdout, exc.stderr)
+        )
         completed = subprocess.CompletedProcess(command, 124, output, "")
 
     if completed.returncode == 0:
