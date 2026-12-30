@@ -92,9 +92,9 @@ def test_agrupa_ordena_por_numero_y_quita_copias_por_contenido():
     assert [photo.md5 for photo in groups["DUR-NEG"]] == ["c"]
 
 
-def test_limita_a_diez_fotos_por_grupo():
-    files = [drive_file(f"CMP-NEG - Camisa negra - {n:03d}.JPG", md5=f"m{n}") for n in range(1, 15)]
-    assert len(group_photos(files)["CMP-NEG"]) == 10
+def test_limita_las_fotos_por_grupo_dejando_margen_sobre_las_diez_del_anuncio():
+    files = [drive_file(f"CMP-NEG - Camisa negra - {n:03d}.JPG", md5=f"m{n}") for n in range(1, 41)]
+    assert len(group_photos(files)["CMP-NEG"]) == 30
 
 
 class FakeRequest:

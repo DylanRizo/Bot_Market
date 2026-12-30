@@ -166,7 +166,80 @@ def test_reemplaza_las_fotos_de_una_sincronizacion_anterior(workspace):
     (stale / "foto_9.jpg").write_bytes(b"vieja")
     groups, download = fake_drive(cache)
     run_sync([item("CMP-NEG-M")], groups, download, {}, images_root=images, inventory_path=base / "a.xlsx", report_path=base / "r.json")
-    assert sorted(path.name for path in stale.iterdir()) == ["foto_1.jpg", "foto_2.jpg"]
+    # La vieja se va y su numero no se reutiliza: un anuncio programado con ella
+    # debe avisar que falta, no salir con otra foto.
+    assert sorted(path.name for path in stale.iterdir()) == ["foto_10.jpg", "foto_11.jpg"]
+    assert b"vieja" not in {path.read_bytes() for path in stale.iterdir()}
+
+
+def sincroniza_fotos(workspace, *fotos: tuple[str, bytes]):
+    """Sincroniza CMP-NEG con esas fotos de Drive, en ese orden: (extension, contenido)."""
+    images, cache, base = workspace
+    files = [
+        {
+            "id": str(index), "name": f"CMP-NEG - Camisa negra - {index:03d}.{ext}",
+            "mimeType": "image/jpeg", "md5Checksum": f"{contenido.decode()}.{ext}",
+        }
+        for index, (ext, contenido) in enumerate(fotos, start=1)
+    ]
+
+    def download(photo):
+        path = cache / photo.md5
+        path.write_bytes(photo.md5.rsplit(".", 1)[0].encode())
+        return path
+
+    run_sync(
+        [item("CMP-NEG-M")], group_photos(files), download, {},
+        images_root=images, inventory_path=base / "a.xlsx", report_path=base / "r.json",
+    )
+    en_carpeta = {path.name: path.read_bytes().decode() for path in (images / "CMP-NEG").iterdir()}
+    anuncio = str(pd.read_excel(base / "a.xlsx").iloc[0]["NombreImg"]).split(";")
+    return en_carpeta, anuncio
+
+
+def test_una_foto_nueva_no_corre_a_las_que_ya_usa_un_anuncio(workspace):
+    sincroniza_fotos(workspace, ("jpg", b"portada"), ("jpg", b"detalle"))
+    carpeta, anuncio = sincroniza_fotos(workspace, ("webp", b"nueva"), ("jpg", b"portada"), ("jpg", b"detalle"))
+    assert carpeta == {"foto_1.jpg": "portada", "foto_2.jpg": "detalle", "foto_3.webp": "nueva"}
+    # El anuncio nuevo respeta el orden de Drive aunque los numeros no lo sigan.
+    assert anuncio == ["foto_3", "foto_1", "foto_2"]
+
+
+def test_el_numero_de_una_foto_retirada_no_pasa_a_otra(workspace):
+    sincroniza_fotos(workspace, ("jpg", b"portada"), ("jpg", b"detalle"))
+    carpeta, _ = sincroniza_fotos(workspace, ("jpg", b"portada"))
+    assert carpeta == {"foto_1.jpg": "portada"}
+    carpeta, _ = sincroniza_fotos(workspace, ("jpg", b"portada"), ("jpg", b"otra"))
+    assert carpeta == {"foto_1.jpg": "portada", "foto_3.jpg": "otra"}
+    # Si vuelve a Drive, recupera su numero.
+    carpeta, _ = sincroniza_fotos(workspace, ("jpg", b"detalle"), ("jpg", b"portada"))
+    assert carpeta == {"foto_1.jpg": "portada", "foto_2.jpg": "detalle"}
+
+
+def test_al_actualizar_el_bot_se_respetan_los_nombres_que_ya_habia(workspace):
+    images, _cache, _base = workspace
+    (images / "CMP-NEG").mkdir()
+    (images / "CMP-NEG" / "foto_4.jpg").write_bytes(b"portada")
+    carpeta, anuncio = sincroniza_fotos(workspace, ("jpg", b"nueva"), ("jpg", b"portada"))
+    assert carpeta == {"foto_4.jpg": "portada", "foto_5.jpg": "nueva"}
+    assert anuncio == ["foto_5", "foto_4"]
+
+
+def test_con_mas_de_diez_fotos_no_se_pierden_las_que_ya_tenian_numero(workspace):
+    antes = [("jpg", f"vieja{n}".encode()) for n in range(1, 11)]
+    sincroniza_fotos(workspace, *antes)
+    carpeta, anuncio = sincroniza_fotos(workspace, ("jpg", b"nueva"), *antes, ("jpg", b"sobrante"))
+    assert len(anuncio) == 10 and anuncio[0] == "foto_11" and "foto_10" not in anuncio
+    assert carpeta["foto_10.jpg"] == "vieja10"
+    assert "sobrante" not in carpeta.values()
+
+
+def test_un_registro_de_numeros_danado_no_detiene_la_sincronizacion(workspace):
+    images, _cache, _base = workspace
+    sincroniza_fotos(workspace, ("jpg", b"portada"), ("jpg", b"detalle"))
+    (images / ".sgi-numeros-fotos.json").write_text("{roto", encoding="utf-8")
+    carpeta, _ = sincroniza_fotos(workspace, ("jpg", b"detalle"), ("jpg", b"portada"))
+    assert carpeta == {"foto_1.jpg": "portada", "foto_2.jpg": "detalle"}
 
 
 def test_todas_las_tallas_de_un_color_comparten_una_sola_carpeta(workspace):
